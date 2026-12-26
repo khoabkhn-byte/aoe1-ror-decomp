@@ -12,7 +12,64 @@
 #include "../include/m_s_obj.h"
 #include "../include/victory.h"
 
-extern FILE *fopen_case_insensitive(const char *path, const char *mode);
+#ifdef __EMSCRIPTEN__
+#include <dirent.h>
+#include <strings.h>
+
+static FILE* fopen_case_insensitive(const char* path, const char* mode) {
+    if (!path || !*path)
+        return 0;
+
+    // 1. Thử mở trực tiếp trước
+    FILE* f = fopen(path, mode);
+    if (f)
+        return f;
+
+    // 2. Tách thư mục và tên file, chuẩn hóa '\' -> '/'
+    char norm[512];
+    strncpy(norm, path, sizeof(norm) - 1);
+    norm[sizeof(norm) - 1] = 0;
+    for (char* p = norm; *p; ++p) {
+        if (*p == '\\')
+            *p = '/';
+    }
+
+    f = fopen(norm, mode);
+    if (f)
+        return f;
+
+    // 3. Thử dò không phân biệt hoa/thường trong thư mục chứa file
+    char* slash = strrchr(norm, '/');
+    const char* dir_path = slash ? norm : ".";
+    const char* base = slash ? (slash + 1) : norm;
+    if (slash)
+        *slash = 0;
+
+    DIR* d = opendir(dir_path);
+    if (!d)
+        return 0;
+
+    struct dirent* ent;
+    while ((ent = readdir(d)) != 0) {
+        if (strcasecmp(ent->d_name, base) == 0) {
+            char resolved[512];
+            if (slash)
+                snprintf(resolved, sizeof(resolved), "%s/%s", dir_path, ent->d_name);
+            else
+                snprintf(resolved, sizeof(resolved), "%s", ent->d_name);
+            closedir(d);
+            return fopen(resolved, mode);
+        }
+    }
+
+    closedir(d);
+    return 0;
+}
+#else
+static FILE* fopen_case_insensitive(const char* path, const char* mode) {
+    return fopen(path, mode);
+}
+#endif
 
 VictoryConditionRuleSystem::VictoryConditionRuleSystem() {
     int* p = this->sn;
