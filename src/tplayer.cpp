@@ -1618,6 +1618,10 @@ void TRIBE_Player::loadAIInformation(char* bL, char* cP, char* rS, int mood, int
     global_save_debug_random_on2 = save_debug_random_on;
     debug_random_on = 0;
 
+    fprintf(stderr, "[AI_INFO_ENTER] p=%d playerAI=%p bL='%s' cP='%s' rS='%s' mapType=%d\n",
+            (int)this->id, (void*)this->playerAI,
+            bL ? bL : "NULL", cP ? cP : "NULL", rS ? rS : "NULL", mapType);
+
     if (this->playerAI) {
         switch (((TRIBE_Game*) rge_base_game)->mapType()) {
             case TRIBE_Game::AllWater:
@@ -1645,27 +1649,45 @@ void TRIBE_Player::loadAIInformation(char* bL, char* cP, char* rS, int mood, int
         strcpy(buildListName, s_empty_string);
         strcpy(ruleSetName, s_empty_string);
 
+        fprintf(stderr, "[AI_INFO_STR] p=%d randomString='%s' noneString='%s' civ=%d diff=%d\n",
+                (int)this->id, randomString, noneString,
+                (int)this->master_player_id, rge_base_game->difficulty());
+
         if (bL) {
             if (strcmp(bL, randomString) == 0) {
+                int tries = 0;
+                int loaded = 0;
                 do {
                     this->intelligentBuildListAndRulesSelection(
                         buildListName, ruleSetName, ((TRIBE_Game*) rge_base_game)->mapType(),
                         ((TRIBE_Game*) rge_base_game)->victoryType(), ((TRIBE_Game*) rge_base_game)->mapSize()
                     );
-                    this->playerAI->logCommonHistory("Loading random game selected build list=%s.", buildListName);
-                } while (this->playerAI->buildAI.loadBuildList(buildListName, this) == 0);
+                    loaded = this->playerAI->buildAI.loadBuildList(buildListName, this);
+                    fprintf(stderr, "[AI_BUILD_LIST] p=%d try=%d name='%s' ruleSet='%s' loaded=%d len=%d\n",
+                            (int)this->id, ++tries, buildListName, ruleSetName, loaded,
+                            this->playerAI->buildAI.buildListLength());
+                    if (tries >= 10) break; // tránh treo vòng lặp vô hạn nếu thiếu file
+                } while (loaded == 0);
             } else {
-                this->playerAI->logCommonHistory("Loading build list=%s.", bL);
-                this->playerAI->buildAI.loadBuildList(bL, this);
+                int loaded = this->playerAI->buildAI.loadBuildList(bL, this);
+                fprintf(stderr, "[AI_BUILD_LIST] p=%d direct='%s' loaded=%d len=%d\n",
+                        (int)this->id, bL, loaded,
+                        this->playerAI->buildAI.buildListLength());
             }
         } else {
+            int tries = 0;
+            int loaded = 0;
             do {
                 this->intelligentBuildListAndRulesSelection(
                     buildListName, ruleSetName, ((TRIBE_Game*) rge_base_game)->mapType(),
                     ((TRIBE_Game*) rge_base_game)->victoryType(), ((TRIBE_Game*) rge_base_game)->mapSize()
                 );
-                this->playerAI->logCommonHistory("Loading default build list=%s.", buildListName);
-            } while (this->playerAI->buildAI.loadBuildList(buildListName, this) == 0);
+                loaded = this->playerAI->buildAI.loadBuildList(buildListName, this);
+                fprintf(stderr, "[AI_BUILD_LIST] p=%d default_try=%d name='%s' ruleSet='%s' loaded=%d len=%d\n",
+                        (int)this->id, ++tries, buildListName, ruleSetName, loaded,
+                        this->playerAI->buildAI.buildListLength());
+                if (tries >= 10) break;
+            } while (loaded == 0);
         }
 
         if (cP != 0) {
@@ -1688,12 +1710,16 @@ void TRIBE_Player::loadAIInformation(char* bL, char* cP, char* rS, int mood, int
     constructionLoaded:
 
         if (rS && strcmp(rS, randomString) != 0) {
+            fprintf(stderr, "[AI_RULES] p=%d loading explicit='%s'\n", (int)this->id, rS);
             this->playerAI->logCommonHistory("Loading rule set=%s.", rS);
             this->playerAI->strategyAI.loadRules(rS);
         } else if (strcmp(ruleSetName, tplayerRandomName) != 0) {
+            fprintf(stderr, "[AI_RULES] p=%d loading selected='%s'\n", (int)this->id, ruleSetName);
             this->playerAI->logCommonHistory("Loading random game selected rule set=%s.", ruleSetName);
             this->playerAI->strategyAI.loadRules(ruleSetName);
         } else {
+            fprintf(stderr, "[AI_RULES] p=%d using code-controlled options (ruleSetName='%s')\n",
+                    (int)this->id, ruleSetName);
             this->playerAI->logCommonHistory("Rule set has been initialized with code-controlled options.");
         }
 
@@ -1731,6 +1757,7 @@ void TRIBE_Player::loadAIInformation(char* bL, char* cP, char* rS, int mood, int
     debug_random_on = save_debug_random_on;
     debug_srand(tplayerSourceName, 2301, saveRand);
 }
+
 
 extern int global_save_debug_random_on3;
 extern int global_save_debug_random_on4;
