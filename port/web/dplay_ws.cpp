@@ -61,7 +61,6 @@ static void copyStr(char* dst, size_t dstSize, const char* src) {
     dst[dstSize - 1] = '\0';
 }
 
-// Tạo GUID giả định danh 1 phòng từ roomId string (vd "r1")
 static GUID makeRoomGuid(const char* roomId) {
     GUID g;
     memset(&g, 0, sizeof(g));
@@ -84,9 +83,10 @@ static void guidToRoomId(const GUID& g, char* out, size_t outSize) {
 
 // ============================================================================
 // Cầu nối JS WebSocket (Emscripten) tới /ws-ror
-// Không dùng _malloc / _free để tránh lỗi "_free is not defined"
+// Có hàng đợi _rorWsQueue để không bao giờ bị rơi gói ror_create / ror_join
 // ============================================================================
 EM_JS(void, ws_ror_connect, (), {
+    if (!Module._rorWsQueue) Module._rorWsQueue = [];
     if (Module._rorWs && (Module._rorWs.readyState === 0 || Module._rorWs.readyState === 1)) {
         return;
     }
@@ -103,7 +103,6 @@ EM_JS(void, ws_ror_connect, (), {
         return 0;
     }
     function callWithStr(fn, args) {
-        // Dùng stackSave/stackRestore + stringToUTF8OnStack để không cần _free
         var sp = stackSave();
         try {
             var mapped = args.map(function(a) {
@@ -118,6 +117,13 @@ EM_JS(void, ws_ror_connect, (), {
     ws.onopen = function() {
         _ror_on_ws_open();
         ws.send(JSON.stringify({ t: 'ror_list' }));
+        // Xả toàn bộ hàng đợi lệnh đã gọi trước khi WS mở xong
+        if (Array.isArray(Module._rorWsQueue)) {
+            while (Module._rorWsQueue.length > 0) {
+                var item = Module._rorWsQueue.shift();
+                ws.send(item);
+            }
+        }
     };
 
     ws.onclose = function() {
@@ -171,22 +177,27 @@ EM_JS(void, ws_ror_connect, (), {
 });
 
 EM_JS(void, ws_ror_send_json, (const char* jsonStr), {
+    var text = UTF8ToString(jsonStr);
+    if (!Module._rorWsQueue) Module._rorWsQueue = [];
     var ws = Module._rorWs;
     if (ws && ws.readyState === 1) {
-        ws.send(UTF8ToString(jsonStr));
+        ws.send(text);
+    } else {
+        Module._rorWsQueue.push(text);
     }
 });
 
 EM_JS(void, ws_ror_send_binary, (uint32_t destId, const uint8_t* data, uint32_t len), {
-    var ws = Module._rorWs;
-    if (!ws || ws.readyState !== 1) return;
     var out = new Uint8Array(4 + len);
     var dv = new DataView(out.buffer);
-    dv.setUint32(0, destId, true); // little-endian
+    dv.setUint32(0, destId, true);
     if (len > 0 && data) {
         out.set(HEAPU8.subarray(data, data + len), 4);
     }
-    ws.send(out.buffer);
+    var ws = Module._rorWs;
+    if (ws && ws.readyState === 1) {
+        ws.send(out.buffer);
+    }
 });
 
 } // namespace
