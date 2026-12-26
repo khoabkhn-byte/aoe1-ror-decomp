@@ -96,10 +96,6 @@ EM_JS(void, ws_ror_connect, (), {
     ws.binaryType = 'arraybuffer';
     Module._rorWs = ws;
 
-    function safeFree(ptr) {
-        if (typeof _free === 'function') { _free(ptr); }
-        else if (Module._free) { Module._free(ptr); }
-    }
     function safeMalloc(n) {
         if (typeof _malloc === 'function') return _malloc(n);
         if (Module._malloc) return Module._malloc(n);
