@@ -38,6 +38,14 @@
 #ifdef __EMSCRIPTEN__
 extern "C" void web_note_file_write(void);  // port/web/main_loop.cpp
 #define NOTE_WRITE() web_note_file_write()
+
+// Hook từ port/web/dplay_ws.cpp
+extern "C" IDirectPlay* CreateWebSocketDirectPlay3(void);
+
+// GUID riêng cho WebSocket DirectPlay provider (dùng cho DirectPlayEnumerateA)
+static const GUID DPSPGUID_WEBSOCKET_RENDER = {
+    0x7e4d2a10, 0x9c3b, 0x4f8e, {0xa1, 0x2b, 0x3c, 0x4d, 0x5e, 0x6f, 0x70, 0x81}
+};
 #else
 #define NOTE_WRITE() ((void) 0)
 #endif
@@ -197,7 +205,7 @@ UINT WINAPI _lread(HFILE file, LPVOID buffer, UINT count) {
 
 LONG WINAPI _hread(HFILE file, LPVOID buffer, LONG count) {
     ssize_t n = read(file, buffer, (size_t) count);
-    return n < 0 ? HFILE_ERROR : (LONG) n;
+    return n < 0 ? (LONG) HFILE_ERROR : (LONG) n;
 }
 
 UINT WINAPI _lwrite(HFILE file, LPCSTR buffer, UINT count) {
@@ -207,7 +215,7 @@ UINT WINAPI _lwrite(HFILE file, LPCSTR buffer, UINT count) {
 
 LONG WINAPI _hwrite(HFILE file, LPCSTR buffer, LONG count) {
     ssize_t n = write(file, buffer, (size_t) count);
-    return n < 0 ? HFILE_ERROR : (LONG) n;
+    return n < 0 ? (LONG) HFILE_ERROR : (LONG) n;
 }
 
 LONG WINAPI _llseek(HFILE file, LONG offset, INT origin) {
@@ -588,7 +596,7 @@ INT WINAPI StretchDIBits(HDC, INT, INT, INT, INT, INT, INT, INT, INT, const VOID
 
 // ---------------------------------------------------------------------------
 // Out of scope: the registry (the multiplayer lobby's keys), intro videos,
-// DirectPlay.
+// DirectPlay (hooked to WebSocket relay on Emscripten).
 
 LSTATUS WINAPI RegCreateKeyExA(HKEY, LPCSTR, DWORD, LPSTR, DWORD, REGSAM, LPSECURITY_ATTRIBUTES, PHKEY key, LPDWORD) {
     if (key != 0)
@@ -614,22 +622,51 @@ HWND VFWAPIV MCIWndCreateA(HWND, HINSTANCE, DWORD, LPCSTR) {
 }
 
 HRESULT WINAPI DirectPlayCreate(LPGUID, LPDIRECTPLAY* out, IUnknown*) {
+#ifdef __EMSCRIPTEN__
+    if (out == 0)
+        return DPERR_INVALIDPARAMS;
+    IDirectPlay* dp = CreateWebSocketDirectPlay3();
+    if (dp != 0) {
+        *out = dp;
+        return DP_OK;
+    }
+    *out = 0;
+    return DPERR_UNAVAILABLE;
+#else
     unsupported("Multiplayer (DirectPlay)");
     if (out != 0)
         *out = 0;
     return DPERR_UNAVAILABLE;
+#endif
 }
 
-HRESULT WINAPI DirectPlayEnumerateA(LPDPENUMDPCALLBACKA, LPVOID) {
+HRESULT WINAPI DirectPlayEnumerateA(LPDPENUMDPCALLBACKA callback, LPVOID context) {
+#ifdef __EMSCRIPTEN__
+    if (callback != 0) {
+        char name[] = "Node.js WebSocket Server (Render)";
+        GUID guid = DPSPGUID_WEBSOCKET_RENDER;
+        callback(&guid, name, 1, 0, context);
+    }
+    return DP_OK;
+#else
     unsupported("Multiplayer (DirectPlay)");
+    (void) callback;
+    (void) context;
     return DPERR_UNAVAILABLE;
+#endif
 }
 
 HRESULT WINAPI DirectPlayLobbyCreateA(LPGUID, LPDIRECTPLAYLOBBYA* out, IUnknown*, LPVOID, DWORD) {
+#ifdef __EMSCRIPTEN__
+    if (out != 0)
+        *out = 0;
+    return DPERR_UNAVAILABLE;
+#else
     unsupported("Multiplayer (DirectPlay lobby)");
     if (out != 0)
         *out = 0;
     return DPERR_UNAVAILABLE;
+#endif
 }
 
 }  // extern "C"
