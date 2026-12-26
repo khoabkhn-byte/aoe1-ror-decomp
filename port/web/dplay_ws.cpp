@@ -139,6 +139,8 @@ EM_JS(void, ws_ror_connect, (), {
                     _ror_on_player_left(msg.id || 0);
                 } else if (msg.t === 'ror_room_closed') {
                     _ror_on_room_closed();
+                } else if (msg.t === 'ror_error') {
+                    console.warn('[DP] ror_error:', msg.error || msg);
                 }
             } catch (e) {}
         } else if (ev.data instanceof ArrayBuffer) {
@@ -178,11 +180,13 @@ extern "C" {
 
 EMSCRIPTEN_KEEPALIVE void ror_on_ws_open() {
     g_wsConnected = true;
+    emscripten_log(EM_LOG_WARN, "[DP] ws open");
 }
 
 EMSCRIPTEN_KEEPALIVE void ror_on_ws_close() {
     g_wsConnected = false;
     g_inSession = false;
+    emscripten_log(EM_LOG_WARN, "[DP] ws close");
 }
 
 EMSCRIPTEN_KEEPALIVE void ror_on_rooms_clear() {
@@ -206,6 +210,8 @@ EMSCRIPTEN_KEEPALIVE void ror_on_joined(const char* roomId, const char* roomName
     g_hostPlayerId = (DPID)hostId;
     g_playerCount = 0;
     g_inSession = true;
+    emscripten_log(EM_LOG_WARN, "[DP] ror_on_joined room='%s' name='%s' you=%d host=%d",
+                   g_currentRoomId, g_currentRoomName, you, hostId);
 }
 
 EMSCRIPTEN_KEEPALIVE void ror_on_player_joined(int id, const char* name) {
@@ -217,6 +223,8 @@ EMSCRIPTEN_KEEPALIVE void ror_on_player_joined(int id, const char* name) {
     WsPlayerInfo& p = g_players[g_playerCount++];
     p.id = pid;
     copyStr(p.name, sizeof(p.name), name ? name : "Player");
+    emscripten_log(EM_LOG_WARN, "[DP] ror_on_player_joined id=%d name='%s' total=%d",
+                   id, p.name, g_playerCount);
 }
 
 EMSCRIPTEN_KEEPALIVE void ror_on_player_left(int id) {
@@ -235,6 +243,7 @@ EMSCRIPTEN_KEEPALIVE void ror_on_player_left(int id) {
 EMSCRIPTEN_KEEPALIVE void ror_on_room_closed() {
     g_inSession = false;
     g_playerCount = 0;
+    emscripten_log(EM_LOG_WARN, "[DP] ror_on_room_closed");
 }
 
 EMSCRIPTEN_KEEPALIVE void ror_on_binary(const uint8_t* ptr, int len) {
@@ -290,7 +299,8 @@ public:
         DPID id = g_myPlayerId ? g_myPlayerId : (g_inSession ? 1 : 2);
         if (lpidPlayer) *lpidPlayer = id;
         const char* pname = (lpPlayerName && lpPlayerName->lpszShortNameA) ? lpPlayerName->lpszShortNameA : "Player";
-        emscripten_log(EM_LOG_WARN, "[DP] CreatePlayer -> id=%u name='%s' inSession=%d", (unsigned)id, pname, (int)g_inSession);
+        emscripten_log(EM_LOG_WARN, "[DP] CreatePlayer -> id=%u name='%s' inSession=%d",
+                       (unsigned)id, pname, (int)g_inSession);
         return DP_OK;
     }
     HRESULT STDMETHODCALLTYPE DeletePlayerFromGroup(DPID, DPID) { return DP_OK; }
@@ -300,7 +310,8 @@ public:
     HRESULT STDMETHODCALLTYPE EnumGroups(LPGUID, LPDPENUMPLAYERSCALLBACK2, LPVOID, DWORD) { return DP_OK; }
     HRESULT STDMETHODCALLTYPE EnumPlayers(LPGUID, LPDPENUMPLAYERSCALLBACK2 lpEnumPlayersCallback2, LPVOID lpContext, DWORD) {
         if (!lpEnumPlayersCallback2) return DPERR_INVALIDPARAMS;
-        emscripten_log(EM_LOG_WARN, "[DP] EnumPlayers count=%d myId=%u hostId=%u", g_playerCount, (unsigned)g_myPlayerId, (unsigned)g_hostPlayerId);
+        emscripten_log(EM_LOG_WARN, "[DP] EnumPlayers count=%d myId=%u hostId=%u",
+                       g_playerCount, (unsigned)g_myPlayerId, (unsigned)g_hostPlayerId);
         for (int i = 0; i < g_playerCount; ++i) {
             const WsPlayerInfo& p = g_players[i];
             DPNAME name;
