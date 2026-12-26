@@ -14,6 +14,7 @@
 #include "../include/taimdmd.h"
 #include "../include/world.h"
 #include <string.h>
+#include <stdio.h>
 
 TribeBuildAIModule::TribeBuildAIModule(void* pW, int pID) : BuildAIModule(pW, pID), md(0) {
 }
@@ -32,7 +33,9 @@ int TribeBuildAIModule::loadBuildList(char* lName, RGE_Player* player) {
     this->typesToIgnore.add(MASTER_OBJECT_HOUSE);
     this->typesToIgnore.add(MASTER_OBJECT_STORAGE_PIT1);
     this->typesToIgnore.add(MASTER_OBJECT_GRANARY);
-    return BuildAIModule::loadBuildList(lName, player);
+    int res = BuildAIModule::loadBuildList(lName, player);
+    printf("[AI_FOPEN] taibldmd::loadBuildList(%s) -> %s\n", lName ? lName : "NULL", res ? "OK" : "FAIL");
+    return res;
 }
 
 void TribeBuildAIModule::initialize() {
