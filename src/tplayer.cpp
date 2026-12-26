@@ -2287,7 +2287,21 @@ void TRIBE_Player::intelligentBuildListAndRulesSelection(char* b, char* r, int m
         }
     }
 
-    rge_base_game->get_string(selectedBuildList + STRING_ID_AI_BUILD_LIST_FIRST, b, 256);
+    int raw_id = selectedBuildList + STRING_ID_AI_BUILD_LIST_FIRST;
+    int low_id = raw_id & 0xFFFF;
+    char b_low[256];
+    b[0] = '\0';
+    b_low[0] = '\0';
+
+    rge_base_game->get_string(raw_id, b, 256);
+    rge_base_game->get_string(low_id, b_low, 256);
+    fprintf(stderr, "[AI_BL_STR] p=%d civ=%d total=%d slot=%d raw=0x%X b='%s' | low=0x%X b_low='%s'\n",
+            (int)this->id, (int)this->master_player_id, total, selectedBuildList,
+            raw_id, b, low_id, b_low);
+
+    if (b[0] == '\0' && b_low[0] != '\0') {
+        strcpy(b, b_low);
+    }
 
     switch (selectedBuildList) {
         case BUILD_LIST_TRIREME_BRONZE:
