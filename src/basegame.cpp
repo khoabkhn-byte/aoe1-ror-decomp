@@ -668,6 +668,7 @@ char* RGE_Base_Game::get_string(long text_id) {
 }
 
 char* RGE_Base_Game::get_string(long string_id, char* str, int max_len) {
+    string_id &= 0xFFFF;
     int result = surface_string_table_load(StringTable, string_id, str, max_len);
     if (!result) {
         *str = 0;
