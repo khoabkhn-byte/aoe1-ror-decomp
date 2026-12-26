@@ -279,14 +279,18 @@ public:
 
     HRESULT STDMETHODCALLTYPE AddPlayerToGroup(DPID, DPID) { return DP_OK; }
     HRESULT STDMETHODCALLTYPE Close() {
+        emscripten_log(EM_LOG_WARN, "[DP] Close()");
         ws_ror_send_json("{\"t\":\"ror_leave\"}");
         g_inSession = false;
         g_playerCount = 0;
         return DP_OK;
     }
     HRESULT STDMETHODCALLTYPE CreateGroup(LPDPID, LPDPNAME, LPVOID, DWORD, DWORD) { return DP_OK; }
-    HRESULT STDMETHODCALLTYPE CreatePlayer(LPDPID lpidPlayer, LPDPNAME, HANDLE, LPVOID, DWORD, DWORD) {
-        if (lpidPlayer) *lpidPlayer = g_myPlayerId ? g_myPlayerId : 1;
+    HRESULT STDMETHODCALLTYPE CreatePlayer(LPDPID lpidPlayer, LPDPNAME lpPlayerName, HANDLE, LPVOID, DWORD, DWORD) {
+        DPID id = g_myPlayerId ? g_myPlayerId : (g_inSession ? 1 : 2);
+        if (lpidPlayer) *lpidPlayer = id;
+        const char* pname = (lpPlayerName && lpPlayerName->lpszShortNameA) ? lpPlayerName->lpszShortNameA : "Player";
+        emscripten_log(EM_LOG_WARN, "[DP] CreatePlayer -> id=%u name='%s' inSession=%d", (unsigned)id, pname, (int)g_inSession);
         return DP_OK;
     }
     HRESULT STDMETHODCALLTYPE DeletePlayerFromGroup(DPID, DPID) { return DP_OK; }
@@ -296,14 +300,15 @@ public:
     HRESULT STDMETHODCALLTYPE EnumGroups(LPGUID, LPDPENUMPLAYERSCALLBACK2, LPVOID, DWORD) { return DP_OK; }
     HRESULT STDMETHODCALLTYPE EnumPlayers(LPGUID, LPDPENUMPLAYERSCALLBACK2 lpEnumPlayersCallback2, LPVOID lpContext, DWORD) {
         if (!lpEnumPlayersCallback2) return DPERR_INVALIDPARAMS;
+        emscripten_log(EM_LOG_WARN, "[DP] EnumPlayers count=%d myId=%u hostId=%u", g_playerCount, (unsigned)g_myPlayerId, (unsigned)g_hostPlayerId);
         for (int i = 0; i < g_playerCount; ++i) {
             const WsPlayerInfo& p = g_players[i];
             DPNAME name;
             memset(&name, 0, sizeof(name));
             name.dwSize = sizeof(name);
             name.lpszShortNameA = const_cast<char*>(p.name);
-            DWORD flags = (p.id == g_hostPlayerId) ? DPPLAYER_SPECTATOR : 0;
-            if (!lpEnumPlayersCallback2(p.id, DPPLAYERTYPE_PLAYER, &name, flags, lpContext)) break;
+            // Không gắn DPPLAYER_SPECTATOR cho host
+            if (!lpEnumPlayersCallback2(p.id, DPPLAYERTYPE_PLAYER, &name, 0, lpContext)) break;
         }
         return DP_OK;
     }
@@ -349,8 +354,11 @@ public:
         memset(desc, 0, sizeof(*desc));
         desc->dwSize = sizeof(*desc);
         desc->dwMaxPlayers = 8;
-        desc->dwCurrentPlayers = (DWORD)g_playerCount;
+        desc->dwCurrentPlayers = (DWORD)(g_playerCount > 0 ? g_playerCount : 1);
         desc->guidInstance = makeRoomGuid(g_currentRoomId);
+        desc->lpszSessionNameA = g_currentRoomName;
+        emscripten_log(EM_LOG_WARN, "[DP] GetSessionDesc room='%s' name='%s' players=%u",
+                       g_currentRoomId, g_currentRoomName, (unsigned)desc->dwCurrentPlayers);
         return DP_OK;
     }
     HRESULT STDMETHODCALLTYPE Initialize(LPGUID) {
@@ -364,14 +372,18 @@ public:
             const char* rname = (lpsd && lpsd->lpszSessionNameA) ? lpsd->lpszSessionNameA : "RoR Game";
             int maxP = (lpsd && lpsd->dwMaxPlayers >= 2) ? (int)lpsd->dwMaxPlayers : 8;
             snprintf(buf, sizeof(buf), "{\"t\":\"ror_create\",\"roomName\":\"%s\",\"playerName\":\"Host\",\"maxPlayers\":%d}", rname, maxP);
+            emscripten_log(EM_LOG_WARN, "[DP] Open CREATE: %s", buf);
             ws_ror_send_json(buf);
             return DP_OK;
         }
         if (dwFlags & DPOPEN_JOIN) {
             char rid[32];
+            rid[0] = '\0';
             if (lpsd) guidToRoomId(lpsd->guidInstance, rid, sizeof(rid));
-            else rid[0] = '\0';
+            if (rid[0] == '\0' && g_roomCount > 0) copyStr(rid, sizeof(rid), g_rooms[0].id);
+            copyStr(g_currentRoomId, sizeof(g_currentRoomId), rid);
             snprintf(buf, sizeof(buf), "{\"t\":\"ror_join\",\"roomId\":\"%s\",\"playerName\":\"Player\"}", rid);
+            emscripten_log(EM_LOG_WARN, "[DP] Open JOIN: %s", buf);
             ws_ror_send_json(buf);
             return DP_OK;
         }
