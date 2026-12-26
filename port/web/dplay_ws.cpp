@@ -1,0 +1,511 @@
+#include <emscripten.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+#include "dplay.h"
+
+namespace {
+
+static const int MAX_WS_ROOMS = 64;
+static const int MAX_WS_PLAYERS = 16;
+static const int MAX_WS_PACKETS = 512;
+static const int MAX_WS_PKT_SIZE = 4096;
+
+struct WsRoomInfo {
+    char id[32];
+    char name[128];
+    DWORD players;
+    DWORD maxPlayers;
+    GUID guid;
+};
+
+struct WsPacket {
+    DPID fromId;
+    DPID toId;
+    int len;
+    uint8_t data[MAX_WS_PKT_SIZE];
+};
+
+struct WsPlayerInfo {
+    DPID id;
+    char name[64];
+};
+
+static WsRoomInfo g_rooms[MAX_WS_ROOMS];
+static int g_roomCount = 0;
+
+static WsPlayerInfo g_players[MAX_WS_PLAYERS];
+static int g_playerCount = 0;
+
+static WsPacket g_rxQueue[MAX_WS_PACKETS];
+static int g_rxHead = 0;
+static int g_rxTail = 0;
+static int g_rxCount = 0;
+
+static DPID g_myPlayerId = 0;
+static DPID g_hostPlayerId = 0;
+static bool g_wsConnected = false;
+static bool g_inSession = false;
+static bool g_isCreatingHost = false;
+static char g_currentRoomId[32] = "";
+static char g_currentRoomName[128] = "";
+
+static void copyStr(char* dst, size_t dstSize, const char* src) {
+    if (!dst || dstSize == 0) return;
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    strncpy(dst, src, dstSize - 1);
+    dst[dstSize - 1] = '\0';
+}
+
+static GUID makeRoomGuid(const char* roomId) {
+    GUID g;
+    memset(&g, 0, sizeof(g));
+    g.Data1 = 0x524F5231; // "ROR1"
+    if (roomId) {
+        size_t len = strlen(roomId);
+        if (len > 8) len = 8;
+        memcpy(g.Data4, roomId, len);
+    }
+    return g;
+}
+
+static void guidToRoomId(const GUID& g, char* out, size_t outSize) {
+    if (outSize == 0) return;
+    char buf[9];
+    memcpy(buf, g.Data4, 8);
+    buf[8] = '\0';
+    copyStr(out, outSize, buf);
+}
+
+// ============================================================================
+// Cầu nối JS WebSocket (Emscripten) tới /ws-ror
+// Có hàng đợi _rorWsQueue để không bao giờ bị rơi gói ror_create / ror_join
+// ============================================================================
+EM_JS(void, ws_ror_connect, (), {
+    if (!Module._rorWsQueue) Module._rorWsQueue = [];
+    if (Module._rorWs && (Module._rorWs.readyState === 0 || Module._rorWs.readyState === 1)) {
+        return;
+    }
+    var proto = (window.location.protocol === 'https:') ? 'wss:' : 'ws:';
+    var url = proto + '//' + window.location.host + '/ws-ror';
+    var ws = new WebSocket(url);
+    ws.binaryType = 'arraybuffer';
+    Module._rorWs = ws;
+
+    function safeMalloc(n) {
+        if (typeof _malloc === 'function') return _malloc(n);
+        if (Module._malloc) return Module._malloc(n);
+        if (typeof stackAlloc === 'function') return stackAlloc(n);
+        return 0;
+    }
+    function callWithStr(fn, args) {
+        var sp = stackSave();
+        try {
+            var mapped = args.map(function(a) {
+                return (typeof a === 'string') ? stringToUTF8OnStack(a) : a;
+            });
+            fn.apply(null, mapped);
+        } finally {
+            stackRestore(sp);
+        }
+    }
+
+    ws.onopen = function() {
+        _ror_on_ws_open();
+        ws.send(JSON.stringify({ t: 'ror_list' }));
+        // Xả toàn bộ hàng đợi lệnh đã gọi trước khi WS mở xong
+        if (Array.isArray(Module._rorWsQueue)) {
+            while (Module._rorWsQueue.length > 0) {
+                var item = Module._rorWsQueue.shift();
+                ws.send(item);
+            }
+        }
+    };
+
+    ws.onclose = function() {
+        _ror_on_ws_close();
+    };
+
+    ws.onmessage = function(ev) {
+        if (typeof ev.data === 'string') {
+            try {
+                var msg = JSON.parse(ev.data);
+                if (msg.t === 'ror_rooms' && Array.isArray(msg.rooms)) {
+                    _ror_on_rooms_clear();
+                    for (var i = 0; i < msg.rooms.length; i++) {
+                        var r = msg.rooms[i];
+                        callWithStr(_ror_on_room_add, [r.id || '', r.name || '', r.players || 1, r.maxPlayers || 8]);
+                    }
+                } else if (msg.t === 'ror_joined') {
+                    callWithStr(_ror_on_joined, [msg.roomId || '', msg.roomName || '', msg.you || 0, msg.hostId || 0]);
+                    if (Array.isArray(msg.players)) {
+                        for (var j = 0; j < msg.players.length; j++) {
+                            var p = msg.players[j];
+                            callWithStr(_ror_on_player_joined, [p.id || 0, p.name || 'Player']);
+                        }
+                    }
+                } else if (msg.t === 'ror_player_joined') {
+                    callWithStr(_ror_on_player_joined, [msg.id || 0, msg.name || 'Player']);
+                } else if (msg.t === 'ror_player_left') {
+                    _ror_on_player_left(msg.id || 0);
+                } else if (msg.t === 'ror_room_closed') {
+                    _ror_on_room_closed();
+                } else if (msg.t === 'ror_error') {
+                    console.warn('[DP] ror_error:', msg.error || msg);
+                }
+            } catch (e) {
+                console.error('[DP] ws parse error:', e);
+            }
+        } else if (ev.data instanceof ArrayBuffer) {
+            var u8 = new Uint8Array(ev.data);
+            if (u8.length < 4) return;
+            var sp = stackSave();
+            try {
+                var ptr = (typeof stackAlloc === 'function') ? stackAlloc(u8.length) : safeMalloc(u8.length);
+                if (!ptr) return;
+                HEAPU8.set(u8, ptr);
+                _ror_on_binary(ptr, u8.length);
+            } finally {
+                stackRestore(sp);
+            }
+        }
+    };
+});
+
+EM_JS(void, ws_ror_send_json, (const char* jsonStr), {
+    var text = UTF8ToString(jsonStr);
+    if (!Module._rorWsQueue) Module._rorWsQueue = [];
+    var ws = Module._rorWs;
+    if (ws && ws.readyState === 1) {
+        ws.send(text);
+    } else {
+        Module._rorWsQueue.push(text);
+    }
+});
+
+EM_JS(void, ws_ror_send_binary, (uint32_t destId, const uint8_t* data, uint32_t len), {
+    var out = new Uint8Array(4 + len);
+    var dv = new DataView(out.buffer);
+    dv.setUint32(0, destId, true);
+    if (len > 0 && data) {
+        out.set(HEAPU8.subarray(data, data + len), 4);
+    }
+    var ws = Module._rorWs;
+    if (ws && ws.readyState === 1) {
+        ws.send(out.buffer);
+    }
+});
+
+} // namespace
+
+// Callback từ JS gọi vào C++
+extern "C" {
+
+EMSCRIPTEN_KEEPALIVE void ror_on_ws_open() {
+    g_wsConnected = true;
+    emscripten_log(EM_LOG_WARN, "[DP] ws open");
+}
+
+EMSCRIPTEN_KEEPALIVE void ror_on_ws_close() {
+    g_wsConnected = false;
+    g_inSession = false;
+    g_isCreatingHost = false;
+    emscripten_log(EM_LOG_WARN, "[DP] ws close");
+}
+
+EMSCRIPTEN_KEEPALIVE void ror_on_rooms_clear() {
+    g_roomCount = 0;
+}
+
+EMSCRIPTEN_KEEPALIVE void ror_on_room_add(const char* id, const char* name, int players, int maxPlayers) {
+    if (g_roomCount >= MAX_WS_ROOMS) return;
+    WsRoomInfo& info = g_rooms[g_roomCount++];
+    copyStr(info.id, sizeof(info.id), id ? id : "");
+    copyStr(info.name, sizeof(info.name), name ? name : "RoR Room");
+    info.players = (DWORD)players;
+    info.maxPlayers = (DWORD)maxPlayers;
+    info.guid = makeRoomGuid(info.id);
+}
+
+EMSCRIPTEN_KEEPALIVE void ror_on_joined(const char* roomId, const char* roomName, int you, int hostId) {
+    copyStr(g_currentRoomId, sizeof(g_currentRoomId), roomId ? roomId : "");
+    copyStr(g_currentRoomName, sizeof(g_currentRoomName), roomName ? roomName : "");
+    g_myPlayerId = (DPID)you;
+    g_hostPlayerId = (DPID)hostId;
+    g_inSession = true;
+    emscripten_log(EM_LOG_WARN, "[DP] ror_on_joined room='%s' name='%s' you=%d host=%d",
+                   g_currentRoomId, g_currentRoomName, you, hostId);
+}
+
+EMSCRIPTEN_KEEPALIVE void ror_on_player_joined(int id, const char* name) {
+    DPID pid = (DPID)id;
+    for (int i = 0; i < g_playerCount; ++i) {
+        if (g_players[i].id == pid) {
+            copyStr(g_players[i].name, sizeof(g_players[i].name), name ? name : "Player");
+            return;
+        }
+    }
+    if (g_playerCount >= MAX_WS_PLAYERS) return;
+    WsPlayerInfo& p = g_players[g_playerCount++];
+    p.id = pid;
+    copyStr(p.name, sizeof(p.name), name ? name : "Player");
+    emscripten_log(EM_LOG_WARN, "[DP] ror_on_player_joined id=%d name='%s' total=%d",
+                   id, p.name, g_playerCount);
+}
+
+EMSCRIPTEN_KEEPALIVE void ror_on_player_left(int id) {
+    DPID pid = (DPID)id;
+    for (int i = 0; i < g_playerCount; ++i) {
+        if (g_players[i].id == pid) {
+            for (int j = i; j < g_playerCount - 1; ++j) {
+                g_players[j] = g_players[j + 1];
+            }
+            --g_playerCount;
+            break;
+        }
+    }
+}
+
+EMSCRIPTEN_KEEPALIVE void ror_on_room_closed() {
+    g_inSession = false;
+    g_isCreatingHost = false;
+    g_playerCount = 0;
+    emscripten_log(EM_LOG_WARN, "[DP] ror_on_room_closed");
+}
+
+EMSCRIPTEN_KEEPALIVE void ror_on_binary(const uint8_t* ptr, int len) {
+    if (len < 4) return;
+    if (g_rxCount >= MAX_WS_PACKETS) return;
+    int payloadLen = len - 4;
+    if (payloadLen > MAX_WS_PKT_SIZE) payloadLen = MAX_WS_PKT_SIZE;
+    WsPacket& pkt = g_rxQueue[g_rxTail];
+    memcpy(&pkt.fromId, ptr, 4);
+    pkt.toId = g_myPlayerId;
+    pkt.len = payloadLen;
+    if (payloadLen > 0) memcpy(pkt.data, ptr + 4, payloadLen);
+    g_rxTail = (g_rxTail + 1) % MAX_WS_PACKETS;
+    ++g_rxCount;
+}
+
+} // extern "C"
+
+// ============================================================================
+// FakeDirectPlay3 implementing IDirectPlay3
+// ============================================================================
+static const GUID kWsProviderGuid = {
+    0x524f5257, 0x5331, 0x4000, { 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01 }
+};
+
+class FakeDirectPlay3 : public IDirectPlay3 {
+public:
+    FakeDirectPlay3() : refCount_(1) {}
+    virtual ~FakeDirectPlay3() {}
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, LPVOID* ppvObj) {
+        if (!ppvObj) return DPERR_INVALIDPARAMS;
+        *ppvObj = this;
+        AddRef();
+        return DP_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() { return ++refCount_; }
+    ULONG STDMETHODCALLTYPE Release() {
+        if (--refCount_ == 0) { delete this; return 0; }
+        return refCount_;
+    }
+
+    HRESULT STDMETHODCALLTYPE AddPlayerToGroup(DPID, DPID) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE Close() {
+        emscripten_log(EM_LOG_WARN, "[DP] Close()");
+        ws_ror_send_json("{\"t\":\"ror_leave\"}");
+        g_inSession = false;
+        g_isCreatingHost = false;
+        g_playerCount = 0;
+        return DP_OK;
+    }
+    HRESULT STDMETHODCALLTYPE CreateGroup(LPDPID, LPDPNAME, LPVOID, DWORD, DWORD) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE CreatePlayer(LPDPID lpidPlayer, LPDPNAME lpPlayerName, HANDLE, LPVOID, DWORD, DWORD) {
+        DPID id = g_myPlayerId ? g_myPlayerId : ((g_inSession || g_isCreatingHost) ? 1 : 2);
+        if (lpidPlayer) *lpidPlayer = id;
+        const char* pname = (lpPlayerName && lpPlayerName->lpszShortNameA) ? lpPlayerName->lpszShortNameA : "Player";
+        emscripten_log(EM_LOG_WARN, "[DP] CreatePlayer -> id=%u name='%s' inSession=%d creatingHost=%d",
+                       (unsigned)id, pname, (int)g_inSession, (int)g_isCreatingHost);
+        return DP_OK;
+    }
+    HRESULT STDMETHODCALLTYPE DeletePlayerFromGroup(DPID, DPID) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE DestroyGroup(DPID) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE DestroyPlayer(DPID) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE EnumGroupPlayers(DPID, LPGUID, LPDPENUMPLAYERSCALLBACK2, LPVOID, DWORD) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE EnumGroups(LPGUID, LPDPENUMPLAYERSCALLBACK2, LPVOID, DWORD) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE EnumPlayers(LPGUID, LPDPENUMPLAYERSCALLBACK2 lpEnumPlayersCallback2, LPVOID lpContext, DWORD) {
+        if (!lpEnumPlayersCallback2) return DPERR_INVALIDPARAMS;
+        emscripten_log(EM_LOG_WARN, "[DP] EnumPlayers count=%d myId=%u hostId=%u",
+                       g_playerCount, (unsigned)g_myPlayerId, (unsigned)g_hostPlayerId);
+        for (int i = 0; i < g_playerCount; ++i) {
+            const WsPlayerInfo& p = g_players[i];
+            DPNAME name;
+            memset(&name, 0, sizeof(name));
+            name.dwSize = sizeof(name);
+            name.lpszShortNameA = const_cast<char*>(p.name);
+            if (!lpEnumPlayersCallback2(p.id, DPPLAYERTYPE_PLAYER, &name, 0, lpContext)) break;
+        }
+        return DP_OK;
+    }
+    HRESULT STDMETHODCALLTYPE EnumSessions(LPDPSESSIONDESC2, DWORD, LPDPENUMSESSIONSCALLBACK2 lpEnumSessionsCallback2, LPVOID lpContext, DWORD) {
+        ws_ror_connect();
+        ws_ror_send_json("{\"t\":\"ror_list\"}");
+        if (!lpEnumSessionsCallback2) return DP_OK;
+        for (int i = 0; i < g_roomCount; ++i) {
+            const WsRoomInfo& r = g_rooms[i];
+            DPSESSIONDESC2 desc;
+            memset(&desc, 0, sizeof(desc));
+            desc.dwSize = sizeof(desc);
+            desc.guidInstance = r.guid;
+            desc.dwMaxPlayers = r.maxPlayers;
+            desc.dwCurrentPlayers = r.players;
+            desc.lpszSessionNameA = const_cast<char*>(r.name);
+            if (!lpEnumSessionsCallback2(&desc, 0, 0, lpContext)) break;
+        }
+        return DP_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetCaps(LPDPCAPS lpDPCaps, DWORD) {
+        if (!lpDPCaps) return DPERR_INVALIDPARAMS;
+        memset(lpDPCaps, 0, sizeof(*lpDPCaps));
+        lpDPCaps->dwSize = sizeof(*lpDPCaps);
+        lpDPCaps->dwMaxPlayers = 8;
+        lpDPCaps->dwMaxBufferSize = 65536;
+        return DP_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetGroupData(DPID, LPVOID, LPDWORD, DWORD) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE GetGroupName(DPID, LPVOID, LPDWORD) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE GetMessageCount(DPID, LPDWORD lpdwCount) {
+        if (lpdwCount) *lpdwCount = (DWORD)g_rxCount;
+        return DP_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetPlayerAddress(DPID, LPVOID, LPDWORD) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE GetPlayerCaps(DPID, LPDPCAPS lpDPCaps, DWORD) { return GetCaps(lpDPCaps, 0); }
+    HRESULT STDMETHODCALLTYPE GetPlayerData(DPID, LPVOID, LPDWORD, DWORD) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE GetPlayerName(DPID, LPVOID, LPDWORD) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE GetSessionDesc(LPVOID lpData, LPDWORD lpdwDataSize) {
+        if (!lpdwDataSize) return DPERR_INVALIDPARAMS;
+        if (*lpdwDataSize < sizeof(DPSESSIONDESC2)) { *lpdwDataSize = sizeof(DPSESSIONDESC2); return DPERR_BUFFERTOOSMALL; }
+        DPSESSIONDESC2* desc = (DPSESSIONDESC2*)lpData;
+        memset(desc, 0, sizeof(*desc));
+        desc->dwSize = sizeof(*desc);
+        desc->dwMaxPlayers = 8;
+        desc->dwCurrentPlayers = (DWORD)(g_playerCount > 0 ? g_playerCount : 1);
+        desc->guidInstance = makeRoomGuid(g_currentRoomId);
+        desc->lpszSessionNameA = g_currentRoomName;
+        emscripten_log(EM_LOG_WARN, "[DP] GetSessionDesc room='%s' name='%s' players=%u",
+                       g_currentRoomId, g_currentRoomName, (unsigned)desc->dwCurrentPlayers);
+        return DP_OK;
+    }
+    HRESULT STDMETHODCALLTYPE Initialize(LPGUID) {
+        ws_ror_connect();
+        return DP_OK;
+    }
+    HRESULT STDMETHODCALLTYPE Open(LPDPSESSIONDESC2 lpsd, DWORD dwFlags) {
+        ws_ror_connect();
+        char buf[512];
+        if (dwFlags & DPOPEN_CREATE) {
+            g_isCreatingHost = true;
+            g_playerCount = 0;
+            const char* rname = (lpsd && lpsd->lpszSessionNameA) ? lpsd->lpszSessionNameA : "RoR Game";
+            int maxP = (lpsd && lpsd->dwMaxPlayers >= 2) ? (int)lpsd->dwMaxPlayers : 8;
+            snprintf(buf, sizeof(buf), "{\"t\":\"ror_create\",\"roomName\":\"%s\",\"playerName\":\"Host\",\"maxPlayers\":%d}", rname, maxP);
+            emscripten_log(EM_LOG_WARN, "[DP] Open CREATE: %s", buf);
+            ws_ror_send_json(buf);
+            return DP_OK;
+        }
+        if (dwFlags & DPOPEN_JOIN) {
+            g_isCreatingHost = false;
+            g_playerCount = 0;
+            char rid[32];
+            rid[0] = '\0';
+            if (lpsd) guidToRoomId(lpsd->guidInstance, rid, sizeof(rid));
+            if (rid[0] == '\0' && g_roomCount > 0) copyStr(rid, sizeof(rid), g_rooms[0].id);
+            copyStr(g_currentRoomId, sizeof(g_currentRoomId), rid);
+            snprintf(buf, sizeof(buf), "{\"t\":\"ror_join\",\"roomId\":\"%s\",\"playerName\":\"Player\"}", rid);
+            emscripten_log(EM_LOG_WARN, "[DP] Open JOIN: %s", buf);
+            ws_ror_send_json(buf);
+            return DP_OK;
+        }
+        return DP_OK;
+    }
+    HRESULT STDMETHODCALLTYPE Receive(LPDPID lpidFrom, LPDPID lpidTo, DWORD, LPVOID lpData, LPDWORD lpdwDataSize) {
+        if (g_rxCount <= 0) return DPERR_NOMESSAGES;
+        WsPacket& pkt = g_rxQueue[g_rxHead];
+        if (lpdwDataSize && (int)*lpdwDataSize < pkt.len) {
+            *lpdwDataSize = (DWORD)pkt.len;
+            return DPERR_BUFFERTOOSMALL;
+        }
+        if (lpidFrom) *lpidFrom = pkt.fromId;
+        if (lpidTo) *lpidTo = pkt.toId;
+        if (lpData && pkt.len > 0) memcpy(lpData, pkt.data, pkt.len);
+        if (lpdwDataSize) *lpdwDataSize = (DWORD)pkt.len;
+        g_rxHead = (g_rxHead + 1) % MAX_WS_PACKETS;
+        --g_rxCount;
+        return DP_OK;
+    }
+    HRESULT STDMETHODCALLTYPE Send(DPID, DPID idTo, DWORD, LPVOID lpData, DWORD dwDataSize) {
+        uint32_t dest = (idTo == DPID_ALLPLAYERS) ? 0 : (uint32_t)idTo;
+        ws_ror_send_binary(dest, (const uint8_t*)lpData, (uint32_t)dwDataSize);
+        return DP_OK;
+    }
+    HRESULT STDMETHODCALLTYPE SetGroupData(DPID, LPVOID, DWORD, DWORD) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE SetGroupName(DPID, LPDPNAME, DWORD) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE SetPlayerData(DPID, LPVOID, DWORD, DWORD) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE SetPlayerName(DPID, LPDPNAME, DWORD) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE SetSessionDesc(LPDPSESSIONDESC2, DWORD) { return DP_OK; }
+
+    // IDirectPlay3 methods
+    HRESULT STDMETHODCALLTYPE AddGroupToGroup(DPID, DPID) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE CreateGroupInGroup(DPID, LPDPID, LPDPNAME, LPVOID, DWORD, DWORD) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE DeleteGroupFromGroup(DPID, DPID) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE EnumConnections(LPCGUID, LPDPENUMCONNECTIONSCALLBACK lpEnumCallback, LPVOID lpContext, DWORD) {
+        if (!lpEnumCallback) return DPERR_INVALIDPARAMS;
+        DPNAME name;
+        memset(&name, 0, sizeof(name));
+        name.dwSize = sizeof(name);
+        name.lpszShortNameA = const_cast<char*>("Node.js WebSocket Server (Render)");
+        lpEnumCallback(&kWsProviderGuid, 0, 0, &name, 0, lpContext);
+        return DP_OK;
+    }
+    HRESULT STDMETHODCALLTYPE EnumGroupsInGroup(DPID, LPGUID, LPDPENUMPLAYERSCALLBACK2, LPVOID, DWORD) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE GetGroupConnectionSettings(DWORD, DPID, LPVOID, LPDWORD) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE InitializeConnection(LPVOID, DWORD) {
+        ws_ror_connect();
+        return DP_OK;
+    }
+    HRESULT STDMETHODCALLTYPE SecureOpen(LPCDPSESSIONDESC2, DWORD, LPCDPSECURITYDESC, LPCDPCREDENTIALS) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE SendChatMessage(DPID, DPID, DWORD, LPDPCHAT) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE SetGroupConnectionSettings(DWORD, DPID, LPDPLCONNECTION) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE StartSession(DWORD, DPID) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE GetGroupFlags(DPID, LPDWORD) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE GetGroupParent(DPID, LPDPID) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE GetPlayerAccount(DPID, DWORD, LPVOID, LPDWORD) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE GetPlayerFlags(DPID, LPDWORD) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE GetPlayerOwner(DPID, LPDPID) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE GetGroupOwner(DPID, LPDPID) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE SetGroupOwner(DPID, DPID) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE SetPlayerOwner(DPID, DPID) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE SendEx(DPID from, DPID to, DWORD flags, LPVOID data, DWORD size, DWORD, DWORD, LPVOID, LPDWORD) {
+        return Send(from, to, flags, data, size);
+    }
+    HRESULT STDMETHODCALLTYPE GetMessageQueue(DPID, DPID, DWORD, LPDWORD lpdwNumMsgs, LPDWORD) {
+        return GetMessageCount(0, lpdwNumMsgs);
+    }
+    HRESULT STDMETHODCALLTYPE CancelMessage(DWORD, DWORD) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE CancelPriority(DWORD, DWORD, DWORD) { return DP_OK; }
+
+private:
+    ULONG refCount_;
+};
+
+// Factory dùng để gắn vào nơi tạo DirectPlay trong com_hand.cpp
+extern "C" IDirectPlay3* CreateWebSocketDirectPlay3() {
+    return new FakeDirectPlay3();
+}
