@@ -47,6 +47,7 @@ static DPID g_myPlayerId = 0;
 static DPID g_hostPlayerId = 0;
 static bool g_wsConnected = false;
 static bool g_inSession = false;
+static bool g_isCreatingHost = false;
 static char g_currentRoomId[32] = "";
 static char g_currentRoomName[128] = "";
 
@@ -83,6 +84,7 @@ static void guidToRoomId(const GUID& g, char* out, size_t outSize) {
 
 // ============================================================================
 // Cầu nối JS WebSocket (Emscripten) tới /ws-ror
+// Không dùng _malloc / _free để tránh lỗi "_free is not defined"
 // ============================================================================
 EM_JS(void, ws_ror_connect, (), {
     if (Module._rorWs && (Module._rorWs.readyState === 0 || Module._rorWs.readyState === 1)) {
@@ -93,6 +95,29 @@ EM_JS(void, ws_ror_connect, (), {
     var ws = new WebSocket(url);
     ws.binaryType = 'arraybuffer';
     Module._rorWs = ws;
+
+    function safeFree(ptr) {
+        if (typeof _free === 'function') { _free(ptr); }
+        else if (Module._free) { Module._free(ptr); }
+    }
+    function safeMalloc(n) {
+        if (typeof _malloc === 'function') return _malloc(n);
+        if (Module._malloc) return Module._malloc(n);
+        if (typeof stackAlloc === 'function') return stackAlloc(n);
+        return 0;
+    }
+    function callWithStr(fn, args) {
+        // Dùng stackSave/stackRestore + stringToUTF8OnStack để không cần _free
+        var sp = stackSave();
+        try {
+            var mapped = args.map(function(a) {
+                return (typeof a === 'string') ? stringToUTF8OnStack(a) : a;
+            });
+            fn.apply(null, mapped);
+        } finally {
+            stackRestore(sp);
+        }
+    }
 
     ws.onopen = function() {
         _ror_on_ws_open();
@@ -111,30 +136,18 @@ EM_JS(void, ws_ror_connect, (), {
                     _ror_on_rooms_clear();
                     for (var i = 0; i < msg.rooms.length; i++) {
                         var r = msg.rooms[i];
-                        var idPtr = stringToNewUTF8(r.id || '');
-                        var namePtr = stringToNewUTF8(r.name || '');
-                        _ror_on_room_add(idPtr, namePtr, r.players || 1, r.maxPlayers || 8);
-                        _free(idPtr);
-                        _free(namePtr);
+                        callWithStr(_ror_on_room_add, [r.id || '', r.name || '', r.players || 1, r.maxPlayers || 8]);
                     }
                 } else if (msg.t === 'ror_joined') {
-                    var roomIdPtr = stringToNewUTF8(msg.roomId || '');
-                    var roomNamePtr = stringToNewUTF8(msg.roomName || '');
-                    _ror_on_joined(roomIdPtr, roomNamePtr, msg.you || 0, msg.hostId || 0);
-                    _free(roomIdPtr);
-                    _free(roomNamePtr);
+                    callWithStr(_ror_on_joined, [msg.roomId || '', msg.roomName || '', msg.you || 0, msg.hostId || 0]);
                     if (Array.isArray(msg.players)) {
                         for (var j = 0; j < msg.players.length; j++) {
                             var p = msg.players[j];
-                            var pNamePtr = stringToNewUTF8(p.name || 'Player');
-                            _ror_on_player_joined(p.id || 0, pNamePtr);
-                            _free(pNamePtr);
+                            callWithStr(_ror_on_player_joined, [p.id || 0, p.name || 'Player']);
                         }
                     }
                 } else if (msg.t === 'ror_player_joined') {
-                    var pnPtr = stringToNewUTF8(msg.name || 'Player');
-                    _ror_on_player_joined(msg.id || 0, pnPtr);
-                    _free(pnPtr);
+                    callWithStr(_ror_on_player_joined, [msg.id || 0, msg.name || 'Player']);
                 } else if (msg.t === 'ror_player_left') {
                     _ror_on_player_left(msg.id || 0);
                 } else if (msg.t === 'ror_room_closed') {
@@ -142,14 +155,21 @@ EM_JS(void, ws_ror_connect, (), {
                 } else if (msg.t === 'ror_error') {
                     console.warn('[DP] ror_error:', msg.error || msg);
                 }
-            } catch (e) {}
+            } catch (e) {
+                console.error('[DP] ws parse error:', e);
+            }
         } else if (ev.data instanceof ArrayBuffer) {
             var u8 = new Uint8Array(ev.data);
             if (u8.length < 4) return;
-            var ptr = _malloc(u8.length);
-            HEAPU8.set(u8, ptr);
-            _ror_on_binary(ptr, u8.length);
-            _free(ptr);
+            var sp = stackSave();
+            try {
+                var ptr = (typeof stackAlloc === 'function') ? stackAlloc(u8.length) : safeMalloc(u8.length);
+                if (!ptr) return;
+                HEAPU8.set(u8, ptr);
+                _ror_on_binary(ptr, u8.length);
+            } finally {
+                stackRestore(sp);
+            }
         }
     };
 });
@@ -186,6 +206,7 @@ EMSCRIPTEN_KEEPALIVE void ror_on_ws_open() {
 EMSCRIPTEN_KEEPALIVE void ror_on_ws_close() {
     g_wsConnected = false;
     g_inSession = false;
+    g_isCreatingHost = false;
     emscripten_log(EM_LOG_WARN, "[DP] ws close");
 }
 
@@ -208,7 +229,6 @@ EMSCRIPTEN_KEEPALIVE void ror_on_joined(const char* roomId, const char* roomName
     copyStr(g_currentRoomName, sizeof(g_currentRoomName), roomName ? roomName : "");
     g_myPlayerId = (DPID)you;
     g_hostPlayerId = (DPID)hostId;
-    g_playerCount = 0;
     g_inSession = true;
     emscripten_log(EM_LOG_WARN, "[DP] ror_on_joined room='%s' name='%s' you=%d host=%d",
                    g_currentRoomId, g_currentRoomName, you, hostId);
@@ -217,7 +237,10 @@ EMSCRIPTEN_KEEPALIVE void ror_on_joined(const char* roomId, const char* roomName
 EMSCRIPTEN_KEEPALIVE void ror_on_player_joined(int id, const char* name) {
     DPID pid = (DPID)id;
     for (int i = 0; i < g_playerCount; ++i) {
-        if (g_players[i].id == pid) return;
+        if (g_players[i].id == pid) {
+            copyStr(g_players[i].name, sizeof(g_players[i].name), name ? name : "Player");
+            return;
+        }
     }
     if (g_playerCount >= MAX_WS_PLAYERS) return;
     WsPlayerInfo& p = g_players[g_playerCount++];
@@ -242,6 +265,7 @@ EMSCRIPTEN_KEEPALIVE void ror_on_player_left(int id) {
 
 EMSCRIPTEN_KEEPALIVE void ror_on_room_closed() {
     g_inSession = false;
+    g_isCreatingHost = false;
     g_playerCount = 0;
     emscripten_log(EM_LOG_WARN, "[DP] ror_on_room_closed");
 }
@@ -291,16 +315,17 @@ public:
         emscripten_log(EM_LOG_WARN, "[DP] Close()");
         ws_ror_send_json("{\"t\":\"ror_leave\"}");
         g_inSession = false;
+        g_isCreatingHost = false;
         g_playerCount = 0;
         return DP_OK;
     }
     HRESULT STDMETHODCALLTYPE CreateGroup(LPDPID, LPDPNAME, LPVOID, DWORD, DWORD) { return DP_OK; }
     HRESULT STDMETHODCALLTYPE CreatePlayer(LPDPID lpidPlayer, LPDPNAME lpPlayerName, HANDLE, LPVOID, DWORD, DWORD) {
-        DPID id = g_myPlayerId ? g_myPlayerId : (g_inSession ? 1 : 2);
+        DPID id = g_myPlayerId ? g_myPlayerId : ((g_inSession || g_isCreatingHost) ? 1 : 2);
         if (lpidPlayer) *lpidPlayer = id;
         const char* pname = (lpPlayerName && lpPlayerName->lpszShortNameA) ? lpPlayerName->lpszShortNameA : "Player";
-        emscripten_log(EM_LOG_WARN, "[DP] CreatePlayer -> id=%u name='%s' inSession=%d",
-                       (unsigned)id, pname, (int)g_inSession);
+        emscripten_log(EM_LOG_WARN, "[DP] CreatePlayer -> id=%u name='%s' inSession=%d creatingHost=%d",
+                       (unsigned)id, pname, (int)g_inSession, (int)g_isCreatingHost);
         return DP_OK;
     }
     HRESULT STDMETHODCALLTYPE DeletePlayerFromGroup(DPID, DPID) { return DP_OK; }
@@ -318,7 +343,6 @@ public:
             memset(&name, 0, sizeof(name));
             name.dwSize = sizeof(name);
             name.lpszShortNameA = const_cast<char*>(p.name);
-            // Không gắn DPPLAYER_SPECTATOR cho host
             if (!lpEnumPlayersCallback2(p.id, DPPLAYERTYPE_PLAYER, &name, 0, lpContext)) break;
         }
         return DP_OK;
@@ -380,6 +404,8 @@ public:
         ws_ror_connect();
         char buf[512];
         if (dwFlags & DPOPEN_CREATE) {
+            g_isCreatingHost = true;
+            g_playerCount = 0;
             const char* rname = (lpsd && lpsd->lpszSessionNameA) ? lpsd->lpszSessionNameA : "RoR Game";
             int maxP = (lpsd && lpsd->dwMaxPlayers >= 2) ? (int)lpsd->dwMaxPlayers : 8;
             snprintf(buf, sizeof(buf), "{\"t\":\"ror_create\",\"roomName\":\"%s\",\"playerName\":\"Host\",\"maxPlayers\":%d}", rname, maxP);
@@ -388,6 +414,8 @@ public:
             return DP_OK;
         }
         if (dwFlags & DPOPEN_JOIN) {
+            g_isCreatingHost = false;
+            g_playerCount = 0;
             char rid[32];
             rid[0] = '\0';
             if (lpsd) guidToRoomId(lpsd->guidInstance, rid, sizeof(rid));
