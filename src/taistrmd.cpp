@@ -12,6 +12,8 @@
 #include "../include/m_s_obj.h"
 #include "../include/victory.h"
 
+extern FILE *fopen_case_insensitive(const char *path, const char *mode);
+
 VictoryConditionRuleSystem::VictoryConditionRuleSystem() {
     int* p = this->sn;
     p[0] = 34;
