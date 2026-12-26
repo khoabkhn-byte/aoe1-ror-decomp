@@ -3,16 +3,18 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
-#include <deque>
-#include <vector>
-#include <string>
-#include "../include/dplay.h"
+#include "dplay.h"
 
 namespace {
 
+static const int MAX_WS_ROOMS = 64;
+static const int MAX_WS_PLAYERS = 16;
+static const int MAX_WS_PACKETS = 512;
+static const int MAX_WS_PKT_SIZE = 4096;
+
 struct WsRoomInfo {
-    std::string id;
-    std::string name;
+    char id[32];
+    char name[128];
     DWORD players;
     DWORD maxPlayers;
     GUID guid;
@@ -21,41 +23,62 @@ struct WsRoomInfo {
 struct WsPacket {
     DPID fromId;
     DPID toId;
-    std::vector<uint8_t> data;
+    int len;
+    uint8_t data[MAX_WS_PKT_SIZE];
 };
 
 struct WsPlayerInfo {
     DPID id;
-    std::string name;
+    char name[64];
 };
 
-// Trạng thái dùng chung cho FakeDirectPlay3
-static std::vector<WsRoomInfo> g_rooms;
-static std::vector<WsPlayerInfo> g_players;
-static std::deque<WsPacket> g_rxQueue;
+static WsRoomInfo g_rooms[MAX_WS_ROOMS];
+static int g_roomCount = 0;
+
+static WsPlayerInfo g_players[MAX_WS_PLAYERS];
+static int g_playerCount = 0;
+
+static WsPacket g_rxQueue[MAX_WS_PACKETS];
+static int g_rxHead = 0;
+static int g_rxTail = 0;
+static int g_rxCount = 0;
+
 static DPID g_myPlayerId = 0;
 static DPID g_hostPlayerId = 0;
 static bool g_wsConnected = false;
 static bool g_inSession = false;
-static std::string g_currentRoomId;
-static std::string g_currentRoomName;
+static char g_currentRoomId[32] = "";
+static char g_currentRoomName[128] = "";
+
+static void copyStr(char* dst, size_t dstSize, const char* src) {
+    if (!dst || dstSize == 0) return;
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    strncpy(dst, src, dstSize - 1);
+    dst[dstSize - 1] = '\0';
+}
 
 // Tạo GUID giả định danh 1 phòng từ roomId string (vd "r1")
-static GUID makeRoomGuid(const std::string& roomId) {
+static GUID makeRoomGuid(const char* roomId) {
     GUID g;
     memset(&g, 0, sizeof(g));
     g.Data1 = 0x524F5231; // "ROR1"
-    size_t len = roomId.size();
-    if (len > 8) len = 8;
-    memcpy(g.Data4, roomId.data(), len);
+    if (roomId) {
+        size_t len = strlen(roomId);
+        if (len > 8) len = 8;
+        memcpy(g.Data4, roomId, len);
+    }
     return g;
 }
 
-static std::string guidToRoomId(const GUID& g) {
+static void guidToRoomId(const GUID& g, char* out, size_t outSize) {
+    if (outSize == 0) return;
     char buf[9];
     memcpy(buf, g.Data4, 8);
     buf[8] = '\0';
-    return std::string(buf);
+    copyStr(out, outSize, buf);
 }
 
 // ============================================================================
@@ -163,44 +186,47 @@ EMSCRIPTEN_KEEPALIVE void ror_on_ws_close() {
 }
 
 EMSCRIPTEN_KEEPALIVE void ror_on_rooms_clear() {
-    g_rooms.clear();
+    g_roomCount = 0;
 }
 
 EMSCRIPTEN_KEEPALIVE void ror_on_room_add(const char* id, const char* name, int players, int maxPlayers) {
-    WsRoomInfo info;
-    info.id = id ? id : "";
-    info.name = name ? name : "RoR Room";
+    if (g_roomCount >= MAX_WS_ROOMS) return;
+    WsRoomInfo& info = g_rooms[g_roomCount++];
+    copyStr(info.id, sizeof(info.id), id ? id : "");
+    copyStr(info.name, sizeof(info.name), name ? name : "RoR Room");
     info.players = (DWORD)players;
     info.maxPlayers = (DWORD)maxPlayers;
     info.guid = makeRoomGuid(info.id);
-    g_rooms.push_back(info);
 }
 
 EMSCRIPTEN_KEEPALIVE void ror_on_joined(const char* roomId, const char* roomName, int you, int hostId) {
-    g_currentRoomId = roomId ? roomId : "";
-    g_currentRoomName = roomName ? roomName : "";
+    copyStr(g_currentRoomId, sizeof(g_currentRoomId), roomId ? roomId : "");
+    copyStr(g_currentRoomName, sizeof(g_currentRoomName), roomName ? roomName : "");
     g_myPlayerId = (DPID)you;
     g_hostPlayerId = (DPID)hostId;
-    g_players.clear();
+    g_playerCount = 0;
     g_inSession = true;
 }
 
 EMSCRIPTEN_KEEPALIVE void ror_on_player_joined(int id, const char* name) {
     DPID pid = (DPID)id;
-    for (auto& p : g_players) {
-        if (p.id == pid) return;
+    for (int i = 0; i < g_playerCount; ++i) {
+        if (g_players[i].id == pid) return;
     }
-    WsPlayerInfo p;
+    if (g_playerCount >= MAX_WS_PLAYERS) return;
+    WsPlayerInfo& p = g_players[g_playerCount++];
     p.id = pid;
-    p.name = name ? name : "Player";
-    g_players.push_back(p);
+    copyStr(p.name, sizeof(p.name), name ? name : "Player");
 }
 
 EMSCRIPTEN_KEEPALIVE void ror_on_player_left(int id) {
     DPID pid = (DPID)id;
-    for (auto it = g_players.begin(); it != g_players.end(); ++it) {
-        if (it->id == pid) {
-            g_players.erase(it);
+    for (int i = 0; i < g_playerCount; ++i) {
+        if (g_players[i].id == pid) {
+            for (int j = i; j < g_playerCount - 1; ++j) {
+                g_players[j] = g_players[j + 1];
+            }
+            --g_playerCount;
             break;
         }
     }
@@ -208,18 +234,21 @@ EMSCRIPTEN_KEEPALIVE void ror_on_player_left(int id) {
 
 EMSCRIPTEN_KEEPALIVE void ror_on_room_closed() {
     g_inSession = false;
-    g_players.clear();
+    g_playerCount = 0;
 }
 
 EMSCRIPTEN_KEEPALIVE void ror_on_binary(const uint8_t* ptr, int len) {
     if (len < 4) return;
-    DPID fromId = 0;
-    memcpy(&fromId, ptr, 4);
-    WsPacket pkt;
-    pkt.fromId = fromId;
+    if (g_rxCount >= MAX_WS_PACKETS) return;
+    int payloadLen = len - 4;
+    if (payloadLen > MAX_WS_PKT_SIZE) payloadLen = MAX_WS_PKT_SIZE;
+    WsPacket& pkt = g_rxQueue[g_rxTail];
+    memcpy(&pkt.fromId, ptr, 4);
     pkt.toId = g_myPlayerId;
-    pkt.data.assign(ptr + 4, ptr + len);
-    g_rxQueue.push_back(std::move(pkt));
+    pkt.len = payloadLen;
+    if (payloadLen > 0) memcpy(pkt.data, ptr + 4, payloadLen);
+    g_rxTail = (g_rxTail + 1) % MAX_WS_PACKETS;
+    ++g_rxCount;
 }
 
 } // extern "C"
@@ -236,64 +265,66 @@ public:
     FakeDirectPlay3() : refCount_(1) {}
     virtual ~FakeDirectPlay3() {}
 
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, LPVOID* ppvObj) override {
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, LPVOID* ppvObj) {
         if (!ppvObj) return DPERR_INVALIDPARAMS;
         *ppvObj = this;
         AddRef();
         return DP_OK;
     }
-    ULONG STDMETHODCALLTYPE AddRef() override { return ++refCount_; }
-    ULONG STDMETHODCALLTYPE Release() override {
+    ULONG STDMETHODCALLTYPE AddRef() { return ++refCount_; }
+    ULONG STDMETHODCALLTYPE Release() {
         if (--refCount_ == 0) { delete this; return 0; }
         return refCount_;
     }
 
-    HRESULT STDMETHODCALLTYPE AddPlayerToGroup(DPID, DPID) override { return DP_OK; }
-    HRESULT STDMETHODCALLTYPE Close() override {
+    HRESULT STDMETHODCALLTYPE AddPlayerToGroup(DPID, DPID) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE Close() {
         ws_ror_send_json("{\"t\":\"ror_leave\"}");
         g_inSession = false;
-        g_players.clear();
+        g_playerCount = 0;
         return DP_OK;
     }
-    HRESULT STDMETHODCALLTYPE CreateGroup(LPDPID, LPDPNAME, LPVOID, DWORD, DWORD) override { return DP_OK; }
-    HRESULT STDMETHODCALLTYPE CreatePlayer(LPDPID lpidPlayer, LPDPNAME lpPlayerName, HANDLE, LPVOID, DWORD, DWORD) override {
+    HRESULT STDMETHODCALLTYPE CreateGroup(LPDPID, LPDPNAME, LPVOID, DWORD, DWORD) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE CreatePlayer(LPDPID lpidPlayer, LPDPNAME, HANDLE, LPVOID, DWORD, DWORD) {
         if (lpidPlayer) *lpidPlayer = g_myPlayerId ? g_myPlayerId : 1;
         return DP_OK;
     }
-    HRESULT STDMETHODCALLTYPE DeletePlayerFromGroup(DPID, DPID) override { return DP_OK; }
-    HRESULT STDMETHODCALLTYPE DestroyGroup(DPID) override { return DP_OK; }
-    HRESULT STDMETHODCALLTYPE DestroyPlayer(DPID) override { return DP_OK; }
-    HRESULT STDMETHODCALLTYPE EnumGroupPlayers(DPID, LPGUID, LPDPENUMPLAYERSCALLBACK2, LPVOID, DWORD) override { return DP_OK; }
-    HRESULT STDMETHODCALLTYPE EnumGroups(LPGUID, LPDPENUMPLAYERSCALLBACK2, LPVOID, DWORD) override { return DP_OK; }
-    HRESULT STDMETHODCALLTYPE EnumPlayers(LPGUID, LPDPENUMPLAYERSCALLBACK2 lpEnumPlayersCallback2, LPVOID lpContext, DWORD) override {
+    HRESULT STDMETHODCALLTYPE DeletePlayerFromGroup(DPID, DPID) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE DestroyGroup(DPID) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE DestroyPlayer(DPID) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE EnumGroupPlayers(DPID, LPGUID, LPDPENUMPLAYERSCALLBACK2, LPVOID, DWORD) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE EnumGroups(LPGUID, LPDPENUMPLAYERSCALLBACK2, LPVOID, DWORD) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE EnumPlayers(LPGUID, LPDPENUMPLAYERSCALLBACK2 lpEnumPlayersCallback2, LPVOID lpContext, DWORD) {
         if (!lpEnumPlayersCallback2) return DPERR_INVALIDPARAMS;
-        for (const auto& p : g_players) {
+        for (int i = 0; i < g_playerCount; ++i) {
+            const WsPlayerInfo& p = g_players[i];
             DPNAME name;
             memset(&name, 0, sizeof(name));
             name.dwSize = sizeof(name);
-            name.lpszShortNameA = const_cast<char*>(p.name.c_str());
+            name.lpszShortNameA = const_cast<char*>(p.name);
             DWORD flags = (p.id == g_hostPlayerId) ? DPPLAYER_SPECTATOR : 0;
             if (!lpEnumPlayersCallback2(p.id, DPPLAYERTYPE_PLAYER, &name, flags, lpContext)) break;
         }
         return DP_OK;
     }
-    HRESULT STDMETHODCALLTYPE EnumSessions(LPDPSESSIONDESC2, DWORD, LPDPENUMSESSIONSCALLBACK2 lpEnumSessionsCallback2, LPVOID lpContext, DWORD) override {
+    HRESULT STDMETHODCALLTYPE EnumSessions(LPDPSESSIONDESC2, DWORD, LPDPENUMSESSIONSCALLBACK2 lpEnumSessionsCallback2, LPVOID lpContext, DWORD) {
         ws_ror_connect();
         ws_ror_send_json("{\"t\":\"ror_list\"}");
         if (!lpEnumSessionsCallback2) return DP_OK;
-        for (const auto& r : g_rooms) {
+        for (int i = 0; i < g_roomCount; ++i) {
+            const WsRoomInfo& r = g_rooms[i];
             DPSESSIONDESC2 desc;
             memset(&desc, 0, sizeof(desc));
             desc.dwSize = sizeof(desc);
             desc.guidInstance = r.guid;
             desc.dwMaxPlayers = r.maxPlayers;
             desc.dwCurrentPlayers = r.players;
-            desc.lpszSessionNameA = const_cast<char*>(r.name.c_str());
-            if (!lpEnumSessionsCallback2(&desc, nullptr, 0, lpContext)) break;
+            desc.lpszSessionNameA = const_cast<char*>(r.name);
+            if (!lpEnumSessionsCallback2(&desc, 0, 0, lpContext)) break;
         }
         return DP_OK;
     }
-    HRESULT STDMETHODCALLTYPE GetCaps(LPDPCAPS lpDPCaps, DWORD) override {
+    HRESULT STDMETHODCALLTYPE GetCaps(LPDPCAPS lpDPCaps, DWORD) {
         if (!lpDPCaps) return DPERR_INVALIDPARAMS;
         memset(lpDPCaps, 0, sizeof(*lpDPCaps));
         lpDPCaps->dwSize = sizeof(*lpDPCaps);
@@ -301,32 +332,32 @@ public:
         lpDPCaps->dwMaxBufferSize = 65536;
         return DP_OK;
     }
-    HRESULT STDMETHODCALLTYPE GetGroupData(DPID, LPVOID, LPDWORD, DWORD) override { return DP_OK; }
-    HRESULT STDMETHODCALLTYPE GetGroupName(DPID, LPVOID, LPDWORD) override { return DP_OK; }
-    HRESULT STDMETHODCALLTYPE GetMessageCount(DPID, LPDWORD lpdwCount) override {
-        if (lpdwCount) *lpdwCount = (DWORD)g_rxQueue.size();
+    HRESULT STDMETHODCALLTYPE GetGroupData(DPID, LPVOID, LPDWORD, DWORD) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE GetGroupName(DPID, LPVOID, LPDWORD) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE GetMessageCount(DPID, LPDWORD lpdwCount) {
+        if (lpdwCount) *lpdwCount = (DWORD)g_rxCount;
         return DP_OK;
     }
-    HRESULT STDMETHODCALLTYPE GetPlayerAddress(DPID, LPVOID, LPDWORD) override { return DP_OK; }
-    HRESULT STDMETHODCALLTYPE GetPlayerCaps(DPID, LPDPCAPS lpDPCaps, DWORD) override { return GetCaps(lpDPCaps, 0); }
-    HRESULT STDMETHODCALLTYPE GetPlayerData(DPID, LPVOID, LPDWORD, DWORD) override { return DP_OK; }
-    HRESULT STDMETHODCALLTYPE GetPlayerName(DPID, LPVOID, LPDWORD) override { return DP_OK; }
-    HRESULT STDMETHODCALLTYPE GetSessionDesc(LPVOID lpData, LPDWORD lpdwDataSize) override {
+    HRESULT STDMETHODCALLTYPE GetPlayerAddress(DPID, LPVOID, LPDWORD) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE GetPlayerCaps(DPID, LPDPCAPS lpDPCaps, DWORD) { return GetCaps(lpDPCaps, 0); }
+    HRESULT STDMETHODCALLTYPE GetPlayerData(DPID, LPVOID, LPDWORD, DWORD) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE GetPlayerName(DPID, LPVOID, LPDWORD) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE GetSessionDesc(LPVOID lpData, LPDWORD lpdwDataSize) {
         if (!lpdwDataSize) return DPERR_INVALIDPARAMS;
         if (*lpdwDataSize < sizeof(DPSESSIONDESC2)) { *lpdwDataSize = sizeof(DPSESSIONDESC2); return DPERR_BUFFERTOOSMALL; }
         DPSESSIONDESC2* desc = (DPSESSIONDESC2*)lpData;
         memset(desc, 0, sizeof(*desc));
         desc->dwSize = sizeof(*desc);
         desc->dwMaxPlayers = 8;
-        desc->dwCurrentPlayers = (DWORD)g_players.size();
+        desc->dwCurrentPlayers = (DWORD)g_playerCount;
         desc->guidInstance = makeRoomGuid(g_currentRoomId);
         return DP_OK;
     }
-    HRESULT STDMETHODCALLTYPE Initialize(LPGUID) override {
+    HRESULT STDMETHODCALLTYPE Initialize(LPGUID) {
         ws_ror_connect();
         return DP_OK;
     }
-    HRESULT STDMETHODCALLTYPE Open(LPDPSESSIONDESC2 lpsd, DWORD dwFlags) override {
+    HRESULT STDMETHODCALLTYPE Open(LPDPSESSIONDESC2 lpsd, DWORD dwFlags) {
         ws_ror_connect();
         char buf[512];
         if (dwFlags & DPOPEN_CREATE) {
@@ -337,77 +368,80 @@ public:
             return DP_OK;
         }
         if (dwFlags & DPOPEN_JOIN) {
-            std::string rid = lpsd ? guidToRoomId(lpsd->guidInstance) : "";
-            snprintf(buf, sizeof(buf), "{\"t\":\"ror_join\",\"roomId\":\"%s\",\"playerName\":\"Player\"}", rid.c_str());
+            char rid[32];
+            if (lpsd) guidToRoomId(lpsd->guidInstance, rid, sizeof(rid));
+            else rid[0] = '\0';
+            snprintf(buf, sizeof(buf), "{\"t\":\"ror_join\",\"roomId\":\"%s\",\"playerName\":\"Player\"}", rid);
             ws_ror_send_json(buf);
             return DP_OK;
         }
         return DP_OK;
     }
-    HRESULT STDMETHODCALLTYPE Receive(LPDPID lpidFrom, LPDPID lpidTo, DWORD, LPVOID lpData, LPDWORD lpdwDataSize) override {
-        if (g_rxQueue.empty()) return DPERR_NOMESSAGES;
-        WsPacket& pkt = g_rxQueue.front();
-        if (lpdwDataSize && *lpdwDataSize < pkt.data.size()) {
-            *lpdwDataSize = (DWORD)pkt.data.size();
+    HRESULT STDMETHODCALLTYPE Receive(LPDPID lpidFrom, LPDPID lpidTo, DWORD, LPVOID lpData, LPDWORD lpdwDataSize) {
+        if (g_rxCount <= 0) return DPERR_NOMESSAGES;
+        WsPacket& pkt = g_rxQueue[g_rxHead];
+        if (lpdwDataSize && (int)*lpdwDataSize < pkt.len) {
+            *lpdwDataSize = (DWORD)pkt.len;
             return DPERR_BUFFERTOOSMALL;
         }
         if (lpidFrom) *lpidFrom = pkt.fromId;
         if (lpidTo) *lpidTo = pkt.toId;
-        if (lpData && !pkt.data.empty()) memcpy(lpData, pkt.data.data(), pkt.data.size());
-        if (lpdwDataSize) *lpdwDataSize = (DWORD)pkt.data.size();
-        g_rxQueue.pop_front();
+        if (lpData && pkt.len > 0) memcpy(lpData, pkt.data, pkt.len);
+        if (lpdwDataSize) *lpdwDataSize = (DWORD)pkt.len;
+        g_rxHead = (g_rxHead + 1) % MAX_WS_PACKETS;
+        --g_rxCount;
         return DP_OK;
     }
-    HRESULT STDMETHODCALLTYPE Send(DPID, DPID idTo, DWORD, LPVOID lpData, DWORD dwDataSize) override {
+    HRESULT STDMETHODCALLTYPE Send(DPID, DPID idTo, DWORD, LPVOID lpData, DWORD dwDataSize) {
         uint32_t dest = (idTo == DPID_ALLPLAYERS) ? 0 : (uint32_t)idTo;
         ws_ror_send_binary(dest, (const uint8_t*)lpData, (uint32_t)dwDataSize);
         return DP_OK;
     }
-    HRESULT STDMETHODCALLTYPE SetGroupData(DPID, LPVOID, DWORD, DWORD) override { return DP_OK; }
-    HRESULT STDMETHODCALLTYPE SetGroupName(DPID, LPDPNAME, DWORD) override { return DP_OK; }
-    HRESULT STDMETHODCALLTYPE SetPlayerData(DPID, LPVOID, DWORD, DWORD) override { return DP_OK; }
-    HRESULT STDMETHODCALLTYPE SetPlayerName(DPID, LPDPNAME, DWORD) override { return DP_OK; }
-    HRESULT STDMETHODCALLTYPE SetSessionDesc(LPDPSESSIONDESC2, DWORD) override { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE SetGroupData(DPID, LPVOID, DWORD, DWORD) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE SetGroupName(DPID, LPDPNAME, DWORD) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE SetPlayerData(DPID, LPVOID, DWORD, DWORD) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE SetPlayerName(DPID, LPDPNAME, DWORD) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE SetSessionDesc(LPDPSESSIONDESC2, DWORD) { return DP_OK; }
 
     // IDirectPlay3 methods
-    HRESULT STDMETHODCALLTYPE AddGroupToGroup(DPID, DPID) override { return DP_OK; }
-    HRESULT STDMETHODCALLTYPE CreateGroupInGroup(DPID, LPDPID, LPDPNAME, LPVOID, DWORD, DWORD) override { return DP_OK; }
-    HRESULT STDMETHODCALLTYPE DeleteGroupFromGroup(DPID, DPID) override { return DP_OK; }
-    HRESULT STDMETHODCALLTYPE EnumConnections(LPCGUID, LPDPENUMCONNECTIONSCALLBACK lpEnumCallback, LPVOID lpContext, DWORD) override {
+    HRESULT STDMETHODCALLTYPE AddGroupToGroup(DPID, DPID) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE CreateGroupInGroup(DPID, LPDPID, LPDPNAME, LPVOID, DWORD, DWORD) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE DeleteGroupFromGroup(DPID, DPID) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE EnumConnections(LPCGUID, LPDPENUMCONNECTIONSCALLBACK lpEnumCallback, LPVOID lpContext, DWORD) {
         if (!lpEnumCallback) return DPERR_INVALIDPARAMS;
         DPNAME name;
         memset(&name, 0, sizeof(name));
         name.dwSize = sizeof(name);
         name.lpszShortNameA = const_cast<char*>("Node.js WebSocket Server (Render)");
-        lpEnumCallback(&kWsProviderGuid, nullptr, 0, &name, 0, lpContext);
+        lpEnumCallback(&kWsProviderGuid, 0, 0, &name, 0, lpContext);
         return DP_OK;
     }
-    HRESULT STDMETHODCALLTYPE EnumGroupsInGroup(DPID, LPGUID, LPDPENUMPLAYERSCALLBACK2, LPVOID, DWORD) override { return DP_OK; }
-    HRESULT STDMETHODCALLTYPE GetGroupConnectionSettings(DWORD, DPID, LPVOID, LPDWORD) override { return DP_OK; }
-    HRESULT STDMETHODCALLTYPE InitializeConnection(LPVOID, DWORD) override {
+    HRESULT STDMETHODCALLTYPE EnumGroupsInGroup(DPID, LPGUID, LPDPENUMPLAYERSCALLBACK2, LPVOID, DWORD) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE GetGroupConnectionSettings(DWORD, DPID, LPVOID, LPDWORD) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE InitializeConnection(LPVOID, DWORD) {
         ws_ror_connect();
         return DP_OK;
     }
-    HRESULT STDMETHODCALLTYPE SecureOpen(LPCDPSESSIONDESC2, DWORD, LPCDPSECURITYDESC, LPCDPCREDENTIALS) override { return DP_OK; }
-    HRESULT STDMETHODCALLTYPE SendChatMessage(DPID, DPID, DWORD, LPDPCHAT) override { return DP_OK; }
-    HRESULT STDMETHODCALLTYPE SetGroupConnectionSettings(DWORD, DPID, LPDPLCONNECTION, DWORD) override { return DP_OK; }
-    HRESULT STDMETHODCALLTYPE StartSession(DWORD, DPID) override { return DP_OK; }
-    HRESULT STDMETHODCALLTYPE GetGroupFlags(DPID, LPDWORD) override { return DP_OK; }
-    HRESULT STDMETHODCALLTYPE GetGroupParent(DPID, LPDPID) override { return DP_OK; }
-    HRESULT STDMETHODCALLTYPE GetPlayerAccount(DPID, DWORD, LPVOID, LPDWORD) override { return DP_OK; }
-    HRESULT STDMETHODCALLTYPE GetPlayerFlags(DPID, LPDWORD) override { return DP_OK; }
-    HRESULT STDMETHODCALLTYPE GetPlayerOwner(DPID, LPDPID) override { return DP_OK; }
-    HRESULT STDMETHODCALLTYPE GetGroupOwner(DPID, LPDPID) override { return DP_OK; }
-    HRESULT STDMETHODCALLTYPE SetGroupOwner(DPID, DPID) override { return DP_OK; }
-    HRESULT STDMETHODCALLTYPE SetPlayerOwner(DPID, DPID) override { return DP_OK; }
-    HRESULT STDMETHODCALLTYPE SendEx(DPID from, DPID to, DWORD flags, LPVOID data, DWORD size, DWORD, DWORD, LPVOID, LPDWORD) override {
+    HRESULT STDMETHODCALLTYPE SecureOpen(LPCDPSESSIONDESC2, DWORD, LPCDPSECURITYDESC, LPCDPCREDENTIALS) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE SendChatMessage(DPID, DPID, DWORD, LPDPCHAT) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE SetGroupConnectionSettings(DWORD, DPID, LPDPLCONNECTION, DWORD) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE StartSession(DWORD, DPID) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE GetGroupFlags(DPID, LPDWORD) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE GetGroupParent(DPID, LPDPID) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE GetPlayerAccount(DPID, DWORD, LPVOID, LPDWORD) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE GetPlayerFlags(DPID, LPDWORD) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE GetPlayerOwner(DPID, LPDPID) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE GetGroupOwner(DPID, LPDPID) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE SetGroupOwner(DPID, DPID) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE SetPlayerOwner(DPID, DPID) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE SendEx(DPID from, DPID to, DWORD flags, LPVOID data, DWORD size, DWORD, DWORD, LPVOID, LPDWORD) {
         return Send(from, to, flags, data, size);
     }
-    HRESULT STDMETHODCALLTYPE GetMessageQueue(DPID, DPID, DWORD, LPDWORD lpdwNumMsgs, LPDWORD) override {
+    HRESULT STDMETHODCALLTYPE GetMessageQueue(DPID, DPID, DWORD, LPDWORD lpdwNumMsgs, LPDWORD) {
         return GetMessageCount(0, lpdwNumMsgs);
     }
-    HRESULT STDMETHODCALLTYPE CancelMessage(DWORD, DWORD) override { return DP_OK; }
-    HRESULT STDMETHODCALLTYPE CancelPriority(DWORD, DWORD, DWORD) override { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE CancelMessage(DWORD, DWORD) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE CancelPriority(DWORD, DWORD, DWORD) { return DP_OK; }
 
 private:
     ULONG refCount_;
