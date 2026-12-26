@@ -261,7 +261,8 @@ int VictoryConditionRuleSystem::loadRules(char* rName) {
 
     if (strcmp(rName, "NONE") != 0 && rName != 0 && strlen(rName) != 0) {
         sprintf(temp, "%s", rName);
-        file = fopen(temp, "r");
+        file = fopen_case_insensitive(temp, "r");
+        printf("[AI_FOPEN] taistrmd::loadRules(%s) -> %s\n", temp, file ? "OK" : "FAIL");
         if (file != 0) {
             while (fgets(temp, 0x100, file) != 0) {
                 // The shipped parser ignores both sscanf results.
