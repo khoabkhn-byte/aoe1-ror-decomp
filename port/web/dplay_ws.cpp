@@ -369,6 +369,7 @@ EMSCRIPTEN_KEEPALIVE void ror_on_binary(const uint8_t* ptr, int len) {
 
     if (payloadLen >= 4 && ptr[4] == 0xFE && ptr[5] == 0xED && ptr[6] == 0xDA && ptr[7] == 0x7A) {
         DPID mappedFrom = (g_hostPlayerId && rawFrom == g_hostPlayerId) ? 1 : rawFrom;
+        emscripten_log(EM_LOG_WARN, "[DP] RX PlayerData from=%u size=%d", (unsigned)mappedFrom, payloadLen - 4);
         enqueueSetPlayerDataSysMsg(mappedFrom, ptr + 8, (DWORD)(payloadLen - 4));
         return;
     }
@@ -605,6 +606,8 @@ public:
     HRESULT STDMETHODCALLTYPE SetGroupData(DPID, LPVOID, DWORD, DWORD) { return DP_OK; }
     HRESULT STDMETHODCALLTYPE SetGroupName(DPID, LPDPNAME, DWORD) { return DP_OK; }
     HRESULT STDMETHODCALLTYPE SetPlayerData(DPID idPlayer, LPVOID lpData, DWORD dwDataSize, DWORD) {
+        emscripten_log(EM_LOG_WARN, "[DP] SetPlayerData id=%u size=%u", (unsigned)idPlayer, (unsigned)dwDataSize);
+        if (!lpData || dwDataSize == 0) return DP_OK;
         if (!lpData || dwDataSize == 0) return DP_OK;
         uint8_t buf[2052];
         if (dwDataSize > 2048) dwDataSize = 2048;
