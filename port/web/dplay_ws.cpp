@@ -89,33 +89,41 @@ static void guidToRoomId(const GUID& g, char* out, size_t outSize) {
     copyStr(out, outSize, buf);
 }
 
+static char g_sysPlayerNames[MAX_WS_PLAYERS][64];
+static int g_sysPlayerNameIdx = 0;
+
 static void enqueueCreatePlayerSysMsg(DPID newPlayerId, const char* name) {
     if (g_rxCount >= MAX_WS_PACKETS) return;
     WsPacket& pkt = g_rxQueue[g_rxTail];
     pkt.fromId = DPID_SYSMSG;
     pkt.toId = g_localPlayerId ? g_localPlayerId : g_myPlayerId;
 
-    // Đặt dữ liệu DPMSG_CREATEPLAYERORGROUP tối thiểu an toàn
-    memset(pkt.data, 0, sizeof(pkt.data));
-    // dwType = DPSYS_CREATEPLAYERORGROUP (4 byte đầu)
-    DWORD dwType = DPSYS_CREATEPLAYERORGROUP;
-    memcpy(pkt.data + 0, &dwType, 4);
-    // dwPlayerType = DPPLAYERTYPE_PLAYER (byte 4..7)
-    DWORD dwPlayerType = DPPLAYERTYPE_PLAYER;
-    memcpy(pkt.data + 4, &dwPlayerType, 4);
-    // dpId = newPlayerId (byte 8..11)
-    memcpy(pkt.data + 8, &newPlayerId, 4);
-    // dwCurrentPlayers (byte 12..15)
-    DWORD dwCur = (DWORD)g_playerCount;
-    memcpy(pkt.data + 12, &dwCur, 4);
+    // Lưu tên vào vùng nhớ static để con trỏ lpszShortNameA luôn hợp lệ khi game đọc
+    char* safeName = g_sysPlayerNames[g_sysPlayerNameIdx % MAX_WS_PLAYERS];
+    g_sysPlayerNameIdx++;
+    copyStr(safeName, 64, (name && name[0]) ? name : "Player");
 
-    pkt.len = 64;
-    (void)name;
+    memset(pkt.data, 0, sizeof(pkt.data));
+
+    DPMSG_CREATEPLAYERORGROUP msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.dwType = DPSYS_CREATEPLAYERORGROUP;
+    msg.dwPlayerType = DPPLAYERTYPE_PLAYER;
+    msg.dpId = newPlayerId;
+    msg.dwCurrentPlayers = (DWORD)g_playerCount;
+    msg.dpnName.dwSize = sizeof(DPNAME);
+    msg.dpnName.lpszShortNameA = safeName;
+    msg.dpnName.lpszLongNameA = safeName;
+    msg.dpIdParent = 0;
+    msg.dwFlags = 0;
+
+    memcpy(pkt.data, &msg, sizeof(msg));
+    pkt.len = (int)sizeof(msg);
 
     g_rxTail = (g_rxTail + 1) % MAX_WS_PACKETS;
     ++g_rxCount;
-    emscripten_log(EM_LOG_WARN, "[DP] enqueue SYS CREATEPLAYER id=%u total=%u",
-                   (unsigned)newPlayerId, (unsigned)dwCur);
+    emscripten_log(EM_LOG_WARN, "[DP] enqueue SYS CREATEPLAYER id=%u name='%s' total=%u size=%d",
+                   (unsigned)newPlayerId, safeName, (unsigned)g_playerCount, pkt.len);
 }
 
 // ============================================================================
