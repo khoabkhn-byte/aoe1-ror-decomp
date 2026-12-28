@@ -96,7 +96,7 @@ static void enqueueCreatePlayerSysMsg(DPID newPlayerId, const char* name) {
     if (g_rxCount >= MAX_WS_PACKETS) return;
     WsPacket& pkt = g_rxQueue[g_rxTail];
     pkt.fromId = DPID_SYSMSG;
-    pkt.toId = g_localPlayerId ? g_localPlayerId : g_myPlayerId;
+    pkt.toId = g_localPlayerId ? g_localPlayerId : 1;
 
     // Lưu tên vào vùng nhớ static để con trỏ lpszShortNameA luôn hợp lệ khi game đọc
     char* safeName = g_sysPlayerNames[g_sysPlayerNameIdx % MAX_WS_PLAYERS];
@@ -303,6 +303,9 @@ EMSCRIPTEN_KEEPALIVE void ror_on_player_joined(int id, const char* name) {
     // Chỉ báo cho game biết khi đây là người chơi KHÁC (không phải chính mình)
     if (g_inSession && pid != g_myPlayerId) {
         DPID mappedId = (g_hostPlayerId && pid == g_hostPlayerId) ? 1 : pid;
+        emscripten_log(EM_LOG_WARN, "[DP] DEBUG MAP: isHost=%d myId=%u hostId=%u pid=%u -> mappedId=%u",
+                       (int)g_isCreatingHost, (unsigned)g_myPlayerId, (unsigned)g_hostPlayerId,
+                       (unsigned)pid, (unsigned)mappedId);
         enqueueCreatePlayerSysMsg(mappedId, p.name);
     }
 }
@@ -526,9 +529,9 @@ public:
         return DP_OK;
     }
     HRESULT STDMETHODCALLTYPE Send(DPID, DPID idTo, DWORD, LPVOID lpData, DWORD dwDataSize) {
-        uint32_t dest = 0; // Broadcast khi chưa biết ID đích trên server
+        uint32_t dest = 0; // Mặc định broadcast khi chưa biết ID đích trên server
         if (idTo == 1 && g_hostPlayerId) dest = (uint32_t)g_hostPlayerId;
-        else if (idTo != DPID_ALLPLAYERS && idTo != 0 && idTo != 2) dest = (uint32_t)idTo;
+        else if (idTo != DPID_ALLPLAYERS && idTo != 0) dest = (uint32_t)idTo;
         if (dwDataSize > 0 && lpData) {
             const uint8_t* b = (const uint8_t*)lpData;
             char hex[64] = "";
@@ -543,6 +546,7 @@ public:
         ws_ror_send_binary(dest, (const uint8_t*)lpData, (uint32_t)dwDataSize);
         return DP_OK;
     }
+
     HRESULT STDMETHODCALLTYPE SetGroupData(DPID, LPVOID, DWORD, DWORD) { return DP_OK; }
     HRESULT STDMETHODCALLTYPE SetGroupName(DPID, LPDPNAME, DWORD) { return DP_OK; }
     HRESULT STDMETHODCALLTYPE SetPlayerData(DPID, LPVOID, DWORD, DWORD) { return DP_OK; }
