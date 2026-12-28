@@ -339,7 +339,9 @@ void RGE_Communications_Synchronize::LogChecksums(
         fputs("\n", file);
     }
 
-    fclose(file);
+    if (file != 0) {
+        fclose(file);
+    }
 }
 
 void RGE_Communications_Synchronize::EnableSyncChecking(int Status) {
