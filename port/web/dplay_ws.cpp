@@ -92,6 +92,34 @@ static void guidToRoomId(const GUID& g, char* out, size_t outSize) {
 static char g_sysPlayerNames[MAX_WS_PLAYERS][64];
 static int g_sysPlayerNameIdx = 0;
 
+static uint8_t g_hostPlayerData[2048];
+static DWORD g_hostPlayerDataLen = 0;
+
+static void enqueueSetPlayerDataSysMsg(DPID playerId, const uint8_t* data, DWORD len) {
+    if (g_rxCount >= MAX_WS_PACKETS || !data || len == 0) return;
+    if (len > sizeof(g_hostPlayerData)) len = sizeof(g_hostPlayerData);
+    memcpy(g_hostPlayerData, data, len);
+    g_hostPlayerDataLen = len;
+
+    WsPacket& pkt = g_rxQueue[g_rxTail];
+    pkt.fromId = DPID_SYSMSG;
+    pkt.toId = g_localPlayerId ? g_localPlayerId : g_myPlayerId;
+    memset(pkt.data, 0, sizeof(pkt.data));
+
+    DPMSG_SETPLAYERORGROUPDATA msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.dwType = DPSYS_SETPLAYERORGROUPDATA;
+    msg.dwPlayerType = DPPLAYERTYPE_PLAYER;
+    msg.dpId = playerId;
+    msg.lpData = g_hostPlayerData;
+    msg.dwDataSize = g_hostPlayerDataLen;
+
+    memcpy(pkt.data, &msg, sizeof(msg));
+    pkt.len = (int)sizeof(msg);
+    g_rxTail = (g_rxTail + 1) % MAX_WS_PACKETS;
+    ++g_rxCount;
+}
+
 static void enqueueCreatePlayerSysMsg(DPID newPlayerId, const char* name) {
     if (g_rxCount >= MAX_WS_PACKETS) return;
     WsPacket& pkt = g_rxQueue[g_rxTail];
@@ -338,6 +366,12 @@ EMSCRIPTEN_KEEPALIVE void ror_on_binary(const uint8_t* ptr, int len) {
     WsPacket& pkt = g_rxQueue[g_rxTail];
     DPID rawFrom = 0;
     memcpy(&rawFrom, ptr, 4);
+
+    if (payloadLen >= 4 && ptr[4] == 0xFE && ptr[5] == 0xED && ptr[6] == 0xDA && ptr[7] == 0x7A) {
+        DPID mappedFrom = (g_hostPlayerId && rawFrom == g_hostPlayerId) ? 1 : rawFrom;
+        enqueueSetPlayerDataSysMsg(mappedFrom, ptr + 8, (DWORD)(payloadLen - 4));
+        return;
+    }
     // Map từ ID server về ID DirectPlay local để khớp CreatePlayer
     if (g_hostPlayerId && rawFrom == g_hostPlayerId) {
         pkt.fromId = 1;
@@ -463,7 +497,28 @@ public:
         emscripten_log(EM_LOG_WARN, "[DP] GetPlayerData id=%u", (unsigned)idPlayer);
         return DP_OK;
     }
-    HRESULT STDMETHODCALLTYPE GetPlayerName(DPID, LPVOID, LPDWORD) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE GetPlayerName(DPID idPlayer, LPVOID lpData, LPDWORD lpdwDataSize) {
+        if (!lpdwDataSize) return DPERR_INVALIDPARAMS;
+        if (*lpdwDataSize < sizeof(DPNAME)) {
+            *lpdwDataSize = sizeof(DPNAME);
+            return DPERR_BUFFERTOOSMALL;
+        }
+        const char* foundName = "Player";
+        for (int i = 0; i < g_playerCount; ++i) {
+            DPID mapped = (g_hostPlayerId && g_players[i].id == g_hostPlayerId) ? 1 : g_players[i].id;
+            if (mapped == idPlayer || g_players[i].id == idPlayer) {
+                foundName = g_players[i].name;
+                break;
+            }
+        }
+        DPNAME* name = (DPNAME*)lpData;
+        memset(name, 0, sizeof(DPNAME));
+        name->dwSize = sizeof(DPNAME);
+        name->lpszShortNameA = const_cast<char*>(foundName);
+        name->lpszLongNameA = const_cast<char*>(foundName);
+        *lpdwDataSize = sizeof(DPNAME);
+        return DP_OK;
+    }
     HRESULT STDMETHODCALLTYPE GetSessionDesc(LPVOID lpData, LPDWORD lpdwDataSize) {
         if (!lpdwDataSize) return DPERR_INVALIDPARAMS;
         if (*lpdwDataSize < sizeof(DPSESSIONDESC2)) { *lpdwDataSize = sizeof(DPSESSIONDESC2); return DPERR_BUFFERTOOSMALL; }
@@ -549,7 +604,15 @@ public:
 
     HRESULT STDMETHODCALLTYPE SetGroupData(DPID, LPVOID, DWORD, DWORD) { return DP_OK; }
     HRESULT STDMETHODCALLTYPE SetGroupName(DPID, LPDPNAME, DWORD) { return DP_OK; }
-    HRESULT STDMETHODCALLTYPE SetPlayerData(DPID, LPVOID, DWORD, DWORD) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE SetPlayerData(DPID idPlayer, LPVOID lpData, DWORD dwDataSize, DWORD) {
+        if (!lpData || dwDataSize == 0) return DP_OK;
+        uint8_t buf[2052];
+        if (dwDataSize > 2048) dwDataSize = 2048;
+        buf[0] = 0xFE; buf[1] = 0xED; buf[2] = 0xDA; buf[3] = 0x7A;
+        memcpy(buf + 4, lpData, dwDataSize);
+        ws_ror_send_binary(0, buf, dwDataSize + 4);
+        return DP_OK;
+    }
     HRESULT STDMETHODCALLTYPE SetPlayerName(DPID, LPDPNAME, DWORD) { return DP_OK; }
     HRESULT STDMETHODCALLTYPE SetSessionDesc(LPDPSESSIONDESC2, DWORD) { return DP_OK; }
 
