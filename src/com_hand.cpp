@@ -23,6 +23,23 @@
 
 static char com_hand_source_path[] = "C:\\msdev\\work\\age1_x1\\Com_hand.cpp";
 
+static TCommunications_Handler* g_active_comm = 0;
+
+extern "C" void ror_sync_local_dpid(unsigned long newId, int isHost) {
+    if (newId == 0) return;
+    unsigned long oldId = local_player_dpid;
+    local_player_dpid = newId;
+    if (isHost && g_active_comm != 0 && oldId != 0 && oldId != newId) {
+        for (int i = 1; i <= 8; ++i) {
+            if (g_active_comm->PlayerOptions.dcoID[i] == oldId) {
+                g_active_comm->PlayerOptions.dcoID[i] = newId;
+                g_active_comm->PlayerOptions.NeedsToBeSent = 1;
+                break;
+            }
+        }
+    }
+}
+
 void TCommunications_Handler::GameOver(void) {
     this->current_turn = 0;
     if (this->InQ)
@@ -136,6 +153,7 @@ static char com_hand_header_path[] = "C:\\msdev\\work\\age1_x1\\com_hand.h";
 
 TCommunications_Handler::TCommunications_Handler(void* WinHandle, unsigned char MaxPlayers, TChat* ChatHandle, GUID AppGuid) {
     L->FlushToDisk(1);
+    g_active_comm = this;
 
     this->ReturnRXPacketSize = this->RXPacketLength;
     this->RXPacketLengthHigh = this->RXPacketLength > this->RXPacketLengthHigh ? this->RXPacketLength : this->RXPacketLengthHigh;
@@ -314,6 +332,7 @@ TCommunications_Handler::TCommunications_Handler(void* WinHandle, unsigned char 
 }
 
 TCommunications_Handler::~TCommunications_Handler() {
+    if (g_active_comm == this) g_active_comm = 0;
     this->DestroyMultiplayerGame();
     this->CloseSession();
     this->ReleaseComm();
