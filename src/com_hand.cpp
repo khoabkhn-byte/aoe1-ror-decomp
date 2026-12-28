@@ -1748,7 +1748,7 @@ void TCommunications_Handler::EvaluateSystemMessage(
                 this->PlayerOptions.NeedsToBeSent = 1;
                 this->PlayerHighSerialNumber[i] = i * 2000;
                 this->ClearRXTXForPlayer(i);
-                this->SendSharedData(0);
+                this->SendSharedData(1);
                 return;
             }
             *this->TBuff = 'I';
