@@ -165,6 +165,28 @@ static void enqueueCreatePlayerSysMsg(DPID newPlayerId, const char* name) {
                    (unsigned)newPlayerId, safeName, (unsigned)g_playerCount, pkt.len);
 }
 
+static void enqueueDestroyPlayerSysMsg(DPID playerId) {
+    if (g_rxCount >= MAX_WS_PACKETS) return;
+    WsPacket& pkt = g_rxQueue[g_rxTail];
+    pkt.fromId = DPID_SYSMSG;
+    pkt.toId = g_localPlayerId ? g_localPlayerId : 1;
+    memset(pkt.data, 0, sizeof(pkt.data));
+
+    DPMSG_DESTROYPLAYERORGROUP msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.dwType = DPSYS_DESTROYPLAYERORGROUP;
+    msg.dwPlayerType = DPPLAYERTYPE_PLAYER;
+    msg.dpId = playerId;
+
+    memcpy(pkt.data, &msg, sizeof(msg));
+    pkt.len = (int)sizeof(msg);
+
+    g_rxTail = (g_rxTail + 1) % MAX_WS_PACKETS;
+    ++g_rxCount;
+    emscripten_log(EM_LOG_WARN, "[DP] enqueue SYS DESTROYPLAYER id=%u size=%d",
+                   (unsigned)playerId, pkt.len);
+}
+
 // ============================================================================
 // Cầu nối JS WebSocket (Emscripten) tới /ws-ror
 // Có hàng đợi _rorWsQueue để không rơi gói ror_create / ror_join
@@ -287,6 +309,7 @@ EM_JS(void, ws_ror_send_binary, (uint32_t destId, const uint8_t* data, uint32_t 
 
 // Callback từ JS gọi vào C++
 extern "C" {
+void ror_sync_local_dpid(unsigned long newId, int isHost);
 
 EMSCRIPTEN_KEEPALIVE void ror_on_ws_open() {
     g_wsConnected = true;
@@ -297,6 +320,11 @@ EMSCRIPTEN_KEEPALIVE void ror_on_ws_close() {
     g_wsConnected = false;
     g_inSession = false;
     g_isCreatingHost = false;
+    g_playerCount = 0;
+    g_myPlayerId = 0;
+    g_localPlayerId = 0;
+    g_hostPlayerId = 0;
+    resetRxQueue();
     emscripten_log(EM_LOG_WARN, "[DP] ws close");
 }
 
@@ -320,6 +348,10 @@ EMSCRIPTEN_KEEPALIVE void ror_on_joined(const char* roomId, const char* roomName
     g_myPlayerId = (DPID)you;
     g_hostPlayerId = (DPID)hostId;
     g_inSession = true;
+    if (you > 0) {
+        g_localPlayerId = (DPID)you;
+        ror_sync_local_dpid((unsigned long)g_localPlayerId, (int)(g_isCreatingHost || you == hostId));
+    }
     emscripten_log(EM_LOG_WARN, "[DP] ror_on_joined room='%s' name='%s' you=%d host=%d local=%u",
                    g_currentRoomId, g_currentRoomName, you, hostId, (unsigned)g_localPlayerId);
 }
@@ -339,13 +371,12 @@ EMSCRIPTEN_KEEPALIVE void ror_on_player_joined(int id, const char* name) {
     emscripten_log(EM_LOG_WARN, "[DP] ror_on_player_joined id=%d name='%s' total=%d",
                    id, p.name, g_playerCount);
 
-    // Chỉ báo cho game biết khi đây là người chơi KHÁC (không phải chính mình)
+    // Dùng trực tiếp ID server đã đồng bộ qua ror_sync_local_dpid
     if (g_inSession && pid != g_myPlayerId) {
-        DPID mappedId = (g_hostPlayerId && pid == g_hostPlayerId) ? 1 : pid;
         emscripten_log(EM_LOG_WARN, "[DP] DEBUG MAP: isHost=%d myId=%u hostId=%u pid=%u -> mappedId=%u",
                        (int)g_isCreatingHost, (unsigned)g_myPlayerId, (unsigned)g_hostPlayerId,
-                       (unsigned)pid, (unsigned)mappedId);
-        enqueueCreatePlayerSysMsg(mappedId, p.name);
+                       (unsigned)pid, (unsigned)pid);
+        enqueueCreatePlayerSysMsg(pid, p.name);
     }
 }
 
@@ -360,18 +391,24 @@ EMSCRIPTEN_KEEPALIVE void ror_on_player_left(int id) {
             break;
         }
     }
+    if (g_inSession && pid != 0 && pid != g_myPlayerId) {
+        enqueueDestroyPlayerSysMsg(pid);
+    }
 }
 
 EMSCRIPTEN_KEEPALIVE void ror_on_room_closed() {
     g_inSession = false;
     g_isCreatingHost = false;
     g_playerCount = 0;
+    g_myPlayerId = 0;
+    g_localPlayerId = 0;
+    g_hostPlayerId = 0;
     resetRxQueue();
     emscripten_log(EM_LOG_WARN, "[DP] ror_on_room_closed");
 }
 
 EMSCRIPTEN_KEEPALIVE void ror_on_binary(const uint8_t* ptr, int len) {
-    if (len < 4) return;
+    if (!g_inSession || len < 4) return;
     if (g_rxCount >= MAX_WS_PACKETS) return;
     int payloadLen = len - 4;
     DPID rawFrom = 0;
@@ -379,27 +416,21 @@ EMSCRIPTEN_KEEPALIVE void ror_on_binary(const uint8_t* ptr, int len) {
     if (g_myPlayerId && rawFrom == g_myPlayerId) return;
 
     if (payloadLen >= 4 && ptr[4] == 0xFE && ptr[5] == 0xED && ptr[6] == 0xDA && ptr[7] == 0x7A) {
-        DPID mappedFrom = (g_hostPlayerId && rawFrom == g_hostPlayerId) ? 1 : rawFrom;
-        emscripten_log(EM_LOG_WARN, "[DP] RX PlayerData from=%u size=%d", (unsigned)mappedFrom, payloadLen - 4);
-        enqueueSetPlayerDataSysMsg(mappedFrom, ptr + 8, (DWORD)(payloadLen - 4));
+        emscripten_log(EM_LOG_WARN, "[DP] RX PlayerData from=%u size=%d", (unsigned)rawFrom, payloadLen - 4);
+        enqueueSetPlayerDataSysMsg(rawFrom, ptr + 8, (DWORD)(payloadLen - 4));
         return;
     }
 
     if (payloadLen > MAX_WS_PKT_SIZE) payloadLen = MAX_WS_PKT_SIZE;
     WsPacket& pkt = g_rxQueue[g_rxTail];
-    // Map từ ID server về ID DirectPlay local để khớp CreatePlayer
-    if (g_hostPlayerId && rawFrom == g_hostPlayerId) {
-        pkt.fromId = 1;
-    } else {
-        pkt.fromId = rawFrom;
-    }
+    pkt.fromId = rawFrom;
     pkt.toId = g_localPlayerId ? g_localPlayerId : g_myPlayerId;
     pkt.len = payloadLen;
     if (payloadLen > 0) memcpy(pkt.data, ptr + 4, payloadLen);
     g_rxTail = (g_rxTail + 1) % MAX_WS_PACKETS;
     ++g_rxCount;
-    emscripten_log(EM_LOG_WARN, "[DP] RX rawFrom=%u mappedFrom=%u to=%u len=%d",
-                   (unsigned)rawFrom, (unsigned)pkt.fromId, (unsigned)pkt.toId, payloadLen);
+    emscripten_log(EM_LOG_WARN, "[DP] RX from=%u to=%u len=%d",
+                   (unsigned)pkt.fromId, (unsigned)pkt.toId, payloadLen);
 }
 
 } // extern "C"
@@ -416,8 +447,12 @@ public:
     FakeDirectPlay3() : refCount_(1) {}
     virtual ~FakeDirectPlay3() {}
 
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, LPVOID* ppvObj) {
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, LPVOID* ppvObj) {
         if (!ppvObj) return DPERR_INVALIDPARAMS;
+        if (memcmp(&riid, &IID_IDirectPlay, sizeof(GUID)) == 0) {
+            *ppvObj = 0;
+            return (HRESULT)0x80004002L; // E_NOINTERFACE
+        }
         *ppvObj = this;
         AddRef();
         return DP_OK;
@@ -444,7 +479,7 @@ public:
     HRESULT STDMETHODCALLTYPE CreateGroup(LPDPID, LPDPNAME, LPVOID, DWORD, DWORD) { return DP_OK; }
     HRESULT STDMETHODCALLTYPE CreatePlayer(LPDPID lpidPlayer, LPDPNAME lpPlayerName, HANDLE, LPVOID, DWORD, DWORD) {
         DPID id = g_isCreatingHost ? 1 : 2;
-        if (!g_isCreatingHost && g_myPlayerId != 0 && g_myPlayerId != g_hostPlayerId) {
+        if (g_myPlayerId != 0) {
             id = g_myPlayerId;
         }
         g_localPlayerId = id;
@@ -466,8 +501,6 @@ public:
         for (int i = 0; i < g_playerCount; ++i) {
             const WsPlayerInfo& p = g_players[i];
             DPID mappedId = p.id;
-            if (g_hostPlayerId && p.id == g_hostPlayerId) mappedId = 1;
-            else if (g_myPlayerId && p.id == g_myPlayerId && g_localPlayerId) mappedId = g_localPlayerId;
             DPNAME name;
             memset(&name, 0, sizeof(name));
             name.dwSize = sizeof(name);
@@ -521,8 +554,7 @@ public:
         }
         const char* foundName = "Player";
         for (int i = 0; i < g_playerCount; ++i) {
-            DPID mapped = (g_hostPlayerId && g_players[i].id == g_hostPlayerId) ? 1 : g_players[i].id;
-            if (mapped == idPlayer || g_players[i].id == idPlayer) {
+            if (g_players[i].id == idPlayer) {
                 foundName = g_players[i].name;
                 break;
             }
@@ -559,6 +591,10 @@ public:
         if (dwFlags & DPOPEN_CREATE) {
             g_isCreatingHost = true;
             g_playerCount = 0;
+            g_inSession = false;
+            g_myPlayerId = 0;
+            g_localPlayerId = 0;
+            g_hostPlayerId = 0;
             resetRxQueue();
             const char* rname = (lpsd && lpsd->lpszSessionNameA && lpsd->lpszSessionNameA[0]) ? lpsd->lpszSessionNameA : "RoR Game";
             copyStr(g_currentRoomName, sizeof(g_currentRoomName), rname);
@@ -571,6 +607,10 @@ public:
         if (dwFlags & DPOPEN_JOIN) {
             g_isCreatingHost = false;
             g_playerCount = 0;
+            g_inSession = false;
+            g_myPlayerId = 0;
+            g_localPlayerId = 0;
+            g_hostPlayerId = 0;
             resetRxQueue();
             char rid[32];
             rid[0] = '\0';
@@ -617,9 +657,8 @@ public:
         return DP_OK;
     }
     HRESULT STDMETHODCALLTYPE Send(DPID, DPID idTo, DWORD, LPVOID lpData, DWORD dwDataSize) {
-        uint32_t dest = 0; // Mặc định broadcast khi chưa biết ID đích trên server
-        if (idTo == 1 && g_hostPlayerId) dest = (uint32_t)g_hostPlayerId;
-        else if (idTo != DPID_ALLPLAYERS && idTo != 0) dest = (uint32_t)idTo;
+        uint32_t dest = 0; // Mặc định broadcast khi gửi DPID_ALLPLAYERS hoặc 0
+        if (idTo != DPID_ALLPLAYERS && idTo != 0) dest = (uint32_t)idTo;
         if (dwDataSize > 0 && lpData) {
             const uint8_t* b = (const uint8_t*)lpData;
             char hex[64] = "";
