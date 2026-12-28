@@ -12,6 +12,13 @@ static const int MAX_WS_PLAYERS = 16;
 static const int MAX_WS_PACKETS = 512;
 static const int MAX_WS_PKT_SIZE = 4096;
 
+#ifndef DPSYS_CREATEPLAYERORGROUP
+#define DPSYS_CREATEPLAYERORGROUP 0x0003
+#endif
+#ifndef DPID_SYSMSG
+#define DPID_SYSMSG 0
+#endif
+
 struct WsRoomInfo {
     char id[32];
     char name[128];
@@ -80,6 +87,35 @@ static void guidToRoomId(const GUID& g, char* out, size_t outSize) {
     memcpy(buf, g.Data4, 8);
     buf[8] = '\0';
     copyStr(out, outSize, buf);
+}
+
+static void enqueueCreatePlayerSysMsg(DPID newPlayerId, const char* name) {
+    if (g_rxCount >= MAX_WS_PACKETS) return;
+    WsPacket& pkt = g_rxQueue[g_rxTail];
+    pkt.fromId = DPID_SYSMSG;
+    pkt.toId = g_localPlayerId ? g_localPlayerId : g_myPlayerId;
+
+    // Đặt dữ liệu DPMSG_CREATEPLAYERORGROUP tối thiểu an toàn
+    memset(pkt.data, 0, sizeof(pkt.data));
+    // dwType = DPSYS_CREATEPLAYERORGROUP (4 byte đầu)
+    DWORD dwType = DPSYS_CREATEPLAYERORGROUP;
+    memcpy(pkt.data + 0, &dwType, 4);
+    // dwPlayerType = DPPLAYERTYPE_PLAYER (byte 4..7)
+    DWORD dwPlayerType = DPPLAYERTYPE_PLAYER;
+    memcpy(pkt.data + 4, &dwPlayerType, 4);
+    // dpId = newPlayerId (byte 8..11)
+    memcpy(pkt.data + 8, &newPlayerId, 4);
+    // dwCurrentPlayers (byte 12..15)
+    DWORD dwCur = (DWORD)g_playerCount;
+    memcpy(pkt.data + 12, &dwCur, 4);
+
+    pkt.len = 64;
+    (void)name;
+
+    g_rxTail = (g_rxTail + 1) % MAX_WS_PACKETS;
+    ++g_rxCount;
+    emscripten_log(EM_LOG_WARN, "[DP] enqueue SYS CREATEPLAYER id=%u total=%u",
+                   (unsigned)newPlayerId, (unsigned)dwCur);
 }
 
 // ============================================================================
@@ -255,6 +291,12 @@ EMSCRIPTEN_KEEPALIVE void ror_on_player_joined(int id, const char* name) {
     copyStr(p.name, sizeof(p.name), name ? name : "Player");
     emscripten_log(EM_LOG_WARN, "[DP] ror_on_player_joined id=%d name='%s' total=%d",
                    id, p.name, g_playerCount);
+
+    // Chỉ báo cho game biết khi đây là người chơi KHÁC (không phải chính mình)
+    if (g_inSession && pid != g_myPlayerId) {
+        DPID mappedId = (g_hostPlayerId && pid == g_hostPlayerId) ? 1 : pid;
+        enqueueCreatePlayerSysMsg(mappedId, p.name);
+    }
 }
 
 EMSCRIPTEN_KEEPALIVE void ror_on_player_left(int id) {
