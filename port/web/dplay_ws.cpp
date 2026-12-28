@@ -469,6 +469,8 @@ public:
         if (lpidTo) *lpidTo = pkt.toId;
         if (lpData && pkt.len > 0) memcpy(lpData, pkt.data, pkt.len);
         if (lpdwDataSize) *lpdwDataSize = (DWORD)pkt.len;
+        emscripten_log(EM_LOG_WARN, "[DP] Receive from=%u to=%u len=%d",
+                       (unsigned)pkt.fromId, (unsigned)pkt.toId, pkt.len);
         g_rxHead = (g_rxHead + 1) % MAX_WS_PACKETS;
         --g_rxCount;
         return DP_OK;
@@ -477,8 +479,17 @@ public:
         uint32_t dest = 0; // Broadcast khi chưa biết ID đích trên server
         if (idTo == 1 && g_hostPlayerId) dest = (uint32_t)g_hostPlayerId;
         else if (idTo != DPID_ALLPLAYERS && idTo != 0 && idTo != 2) dest = (uint32_t)idTo;
-        emscripten_log(EM_LOG_WARN, "[DP] Send idTo=%u dest=%u size=%u",
-                       (unsigned)idTo, (unsigned)dest, (unsigned)dwDataSize);
+        if (dwDataSize > 0 && lpData) {
+            const uint8_t* b = (const uint8_t*)lpData;
+            char hex[64] = "";
+            int n = dwDataSize < 16 ? (int)dwDataSize : 16;
+            for (int i = 0; i < n; ++i) snprintf(hex + i * 3, sizeof(hex) - i * 3, "%02X ", b[i]);
+            emscripten_log(EM_LOG_WARN, "[DP] Send idTo=%u dest=%u size=%u data=%s",
+                           (unsigned)idTo, (unsigned)dest, (unsigned)dwDataSize, hex);
+        } else {
+            emscripten_log(EM_LOG_WARN, "[DP] Send idTo=%u dest=%u size=%u",
+                           (unsigned)idTo, (unsigned)dest, (unsigned)dwDataSize);
+        }
         ws_ror_send_binary(dest, (const uint8_t*)lpData, (uint32_t)dwDataSize);
         return DP_OK;
     }
