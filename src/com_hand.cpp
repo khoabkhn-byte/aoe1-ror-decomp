@@ -30,11 +30,11 @@ extern "C" void ror_sync_local_dpid(unsigned long newId, int isHost) {
     if (newId == 0) return;
     unsigned long oldId = local_player_dpid;
     local_player_dpid = newId;
-    if (isHost && g_active_comm != 0 && oldId != 0 && oldId != newId) {
+    if (isHost && g_active_comm != 0 && g_active_player_options != 0 && oldId != 0 && oldId != newId) {
         for (int i = 1; i <= 8; ++i) {
-            if (g_active_comm->PlayerOptions.dcoID[i] == oldId) {
-                g_active_comm->PlayerOptions.dcoID[i] = newId;
-                g_active_comm->PlayerOptions.NeedsToBeSent = 1;
+            if (g_active_player_options->dcoID[i] == oldId) {
+                g_active_player_options->dcoID[i] = newId;
+                g_active_player_options->NeedsToBeSent = 1;
                 break;
             }
         }
