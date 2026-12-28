@@ -174,6 +174,7 @@ def main() -> int:
                 shutil.copy2(sdl_packages[package] / relative, fonts / Path(relative).name)
         page = output / "index.html"
         link_args = [empp, *optimize, *mem64, *web_config["link_flags"],
+                     "--profiling-funcs",
                      *(["-sASSERTIONS=2", "-sSAFE_HEAP=2", "-sSTACK_OVERFLOW_CHECK=2"] if args.debug else []),
                      "--preload-file", f"{fonts}@/fonts",
                      *[row["object"] for row in rows], "-o", page]
