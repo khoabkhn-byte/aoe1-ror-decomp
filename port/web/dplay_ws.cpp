@@ -296,6 +296,8 @@ EMSCRIPTEN_KEEPALIVE void ror_on_binary(const uint8_t* ptr, int len) {
     if (payloadLen > 0) memcpy(pkt.data, ptr + 4, payloadLen);
     g_rxTail = (g_rxTail + 1) % MAX_WS_PACKETS;
     ++g_rxCount;
+    emscripten_log(EM_LOG_WARN, "[DP] RX rawFrom=%u mappedFrom=%u to=%u len=%d",
+                   (unsigned)rawFrom, (unsigned)pkt.fromId, (unsigned)pkt.toId, payloadLen);
 }
 
 } // extern "C"
@@ -404,7 +406,10 @@ public:
     }
     HRESULT STDMETHODCALLTYPE GetPlayerAddress(DPID, LPVOID, LPDWORD) { return DP_OK; }
     HRESULT STDMETHODCALLTYPE GetPlayerCaps(DPID, LPDPCAPS lpDPCaps, DWORD) { return GetCaps(lpDPCaps, 0); }
-    HRESULT STDMETHODCALLTYPE GetPlayerData(DPID, LPVOID, LPDWORD, DWORD) { return DP_OK; }
+    HRESULT STDMETHODCALLTYPE GetPlayerData(DPID idPlayer, LPVOID, LPDWORD, DWORD) {
+        emscripten_log(EM_LOG_WARN, "[DP] GetPlayerData id=%u", (unsigned)idPlayer);
+        return DP_OK;
+    }
     HRESULT STDMETHODCALLTYPE GetPlayerName(DPID, LPVOID, LPDWORD) { return DP_OK; }
     HRESULT STDMETHODCALLTYPE GetSessionDesc(LPVOID lpData, LPDWORD lpdwDataSize) {
         if (!lpdwDataSize) return DPERR_INVALIDPARAMS;
@@ -472,6 +477,8 @@ public:
         uint32_t dest = 0; // Broadcast khi chưa biết ID đích trên server
         if (idTo == 1 && g_hostPlayerId) dest = (uint32_t)g_hostPlayerId;
         else if (idTo != DPID_ALLPLAYERS && idTo != 0 && idTo != 2) dest = (uint32_t)idTo;
+        emscripten_log(EM_LOG_WARN, "[DP] Send idTo=%u dest=%u size=%u",
+                       (unsigned)idTo, (unsigned)dest, (unsigned)dwDataSize);
         ws_ror_send_binary(dest, (const uint8_t*)lpData, (uint32_t)dwDataSize);
         return DP_OK;
     }
