@@ -212,7 +212,7 @@ TCommunications_Handler::TCommunications_Handler(void* WinHandle, unsigned char 
         } else {
             result = 0;
         }
-        this-> = result;
+        this->FriendlyName = result;
     }
 
     count = MaxPlayers + 1;
@@ -2904,12 +2904,16 @@ long TCommunications_Handler::CommOut(ulong To, uchar MsgType, void* Msg, int Le
     if (this->RGE_Guaranteed_Delivery != 0) {
         if (FullLength == 0) {
             L->Log("+++Damaged Msg 0b");
+            delete txMsg;
+            delete[] OutCommBuff;
             return (long) 0x80004005;
         }
         if (OutgoingCount != 0) {
             if (local_player_dpid == 0) {
                 L->Log("+++BAD DCOID=0 NO TX");
                 --this->GTDSerialNo;
+                delete txMsg;
+                delete[] OutCommBuff;
                 return (long) 0x80004005;
             }
 
@@ -2951,6 +2955,8 @@ long TCommunications_Handler::CommOut(ulong To, uchar MsgType, void* Msg, int Le
     } else if (OutgoingCount != 0) {
         if (local_player_dpid == 0) {
             L->Log("+++BAD DCOID=0 NO TX");
+            delete txMsg;
+            delete[] OutCommBuff;
             return (long) 0x80004005;
         }
 
