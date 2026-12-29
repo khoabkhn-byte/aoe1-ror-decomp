@@ -22,6 +22,17 @@ static const int MAX_WS_PKT_SIZE = 4096;
 #define DPRECEIVE_PEEK 0x00000008
 #endif
 
+EM_JS(int, dp_log_enabled, (), {
+    return (typeof window !== 'undefined' && window.__ROR_DP_LOG) ? 1 : 0;
+});
+
+#define DP_LOG(...) \
+    do { \
+        if (dp_log_enabled()) { \
+            emscripten_log(EM_LOG_WARN, __VA_ARGS__); \
+        } \
+    } while (0)
+
 struct WsRoomInfo {
     char id[32];
     char name[128];
@@ -137,7 +148,6 @@ static void enqueueCreatePlayerSysMsg(DPID newPlayerId, const char* name) {
     pkt.fromId = DPID_SYSMSG;
     pkt.toId = g_localPlayerId ? g_localPlayerId : 1;
 
-    // Lưu tên vào vùng nhớ static để con trỏ lpszShortNameA luôn hợp lệ khi game đọc
     char* safeName = g_sysPlayerNames[g_sysPlayerNameIdx % MAX_WS_PLAYERS];
     g_sysPlayerNameIdx++;
     copyStr(safeName, 64, (name && name[0]) ? name : "Player");
@@ -161,8 +171,8 @@ static void enqueueCreatePlayerSysMsg(DPID newPlayerId, const char* name) {
 
     g_rxTail = (g_rxTail + 1) % MAX_WS_PACKETS;
     ++g_rxCount;
-    emscripten_log(EM_LOG_WARN, "[DP] enqueue SYS CREATEPLAYER id=%u name='%s' total=%u size=%d",
-                   (unsigned)newPlayerId, safeName, (unsigned)g_playerCount, pkt.len);
+    DP_LOG("[DP] enqueue SYS CREATEPLAYER id=%u name='%s' total=%u size=%d",
+           (unsigned)newPlayerId, safeName, (unsigned)g_playerCount, pkt.len);
 }
 
 static void enqueueDestroyPlayerSysMsg(DPID playerId) {
@@ -183,8 +193,8 @@ static void enqueueDestroyPlayerSysMsg(DPID playerId) {
 
     g_rxTail = (g_rxTail + 1) % MAX_WS_PACKETS;
     ++g_rxCount;
-    emscripten_log(EM_LOG_WARN, "[DP] enqueue SYS DESTROYPLAYER id=%u size=%d",
-                   (unsigned)playerId, pkt.len);
+    DP_LOG("[DP] enqueue SYS DESTROYPLAYER id=%u size=%d",
+           (unsigned)playerId, pkt.len);
 }
 
 // ============================================================================
@@ -192,6 +202,13 @@ static void enqueueDestroyPlayerSysMsg(DPID playerId) {
 // Có hàng đợi _rorWsQueue để không rơi gói ror_create / ror_join
 // ============================================================================
 EM_JS(void, ws_ror_connect, (), {
+    function dpLog() {
+        if (typeof window !== 'undefined' && window.__ROR_DP_LOG) {
+            var args = Array.prototype.slice.call(arguments);
+            args.unshift('[DP]');
+            console.warn.apply(console, args);
+        }
+    }
     if (!Module._rorWsQueue) Module._rorWsQueue = [];
     if (Module._rorWs && (Module._rorWs.readyState === 0 || Module._rorWs.readyState === 1)) {
         return;
@@ -260,7 +277,7 @@ EM_JS(void, ws_ror_connect, (), {
                 } else if (msg.t === 'ror_room_closed') {
                     _ror_on_room_closed();
                 } else if (msg.t === 'ror_error') {
-                    console.warn('[DP] ror_error:', msg.error || msg);
+                    dpLog('ror_error:', msg.error || msg);
                 }
             } catch (e) {
                 console.error('[DP] ws parse error:', e);
@@ -313,7 +330,7 @@ void ror_sync_local_dpid(unsigned long newId, int isHost);
 
 EMSCRIPTEN_KEEPALIVE void ror_on_ws_open() {
     g_wsConnected = true;
-    emscripten_log(EM_LOG_WARN, "[DP] ws open");
+    DP_LOG("[DP] ws open");
 }
 
 EMSCRIPTEN_KEEPALIVE void ror_on_ws_close() {
@@ -325,7 +342,7 @@ EMSCRIPTEN_KEEPALIVE void ror_on_ws_close() {
     g_localPlayerId = 0;
     g_hostPlayerId = 0;
     resetRxQueue();
-    emscripten_log(EM_LOG_WARN, "[DP] ws close");
+    DP_LOG("[DP] ws close");
 }
 
 EMSCRIPTEN_KEEPALIVE void ror_on_rooms_clear() {
@@ -352,8 +369,8 @@ EMSCRIPTEN_KEEPALIVE void ror_on_joined(const char* roomId, const char* roomName
         g_localPlayerId = (DPID)you;
         ror_sync_local_dpid((unsigned long)g_localPlayerId, (int)(g_isCreatingHost || you == hostId));
     }
-    emscripten_log(EM_LOG_WARN, "[DP] ror_on_joined room='%s' name='%s' you=%d host=%d local=%u",
-                   g_currentRoomId, g_currentRoomName, you, hostId, (unsigned)g_localPlayerId);
+    DP_LOG("[DP] ror_on_joined room='%s' name='%s' you=%d host=%d local=%u",
+           g_currentRoomId, g_currentRoomName, you, hostId, (unsigned)g_localPlayerId);
 }
 
 EMSCRIPTEN_KEEPALIVE void ror_on_player_joined(int id, const char* name) {
@@ -368,14 +385,13 @@ EMSCRIPTEN_KEEPALIVE void ror_on_player_joined(int id, const char* name) {
     WsPlayerInfo& p = g_players[g_playerCount++];
     p.id = pid;
     copyStr(p.name, sizeof(p.name), name ? name : "Player");
-    emscripten_log(EM_LOG_WARN, "[DP] ror_on_player_joined id=%d name='%s' total=%d",
-                   id, p.name, g_playerCount);
+    DP_LOG("[DP] ror_on_player_joined id=%d name='%s' total=%d",
+           id, p.name, g_playerCount);
 
-    // Dùng trực tiếp ID server đã đồng bộ qua ror_sync_local_dpid
     if (g_inSession && pid != g_myPlayerId) {
-        emscripten_log(EM_LOG_WARN, "[DP] DEBUG MAP: isHost=%d myId=%u hostId=%u pid=%u -> mappedId=%u",
-                       (int)g_isCreatingHost, (unsigned)g_myPlayerId, (unsigned)g_hostPlayerId,
-                       (unsigned)pid, (unsigned)pid);
+        DP_LOG("[DP] DEBUG MAP: isHost=%d myId=%u hostId=%u pid=%u -> mappedId=%u",
+               (int)g_isCreatingHost, (unsigned)g_myPlayerId, (unsigned)g_hostPlayerId,
+               (unsigned)pid, (unsigned)pid);
         enqueueCreatePlayerSysMsg(pid, p.name);
     }
 }
@@ -404,7 +420,7 @@ EMSCRIPTEN_KEEPALIVE void ror_on_room_closed() {
     g_localPlayerId = 0;
     g_hostPlayerId = 0;
     resetRxQueue();
-    emscripten_log(EM_LOG_WARN, "[DP] ror_on_room_closed");
+    DP_LOG("[DP] ror_on_room_closed");
 }
 
 EMSCRIPTEN_KEEPALIVE void ror_on_binary(const uint8_t* ptr, int len) {
@@ -416,7 +432,7 @@ EMSCRIPTEN_KEEPALIVE void ror_on_binary(const uint8_t* ptr, int len) {
     if (g_myPlayerId && rawFrom == g_myPlayerId) return;
 
     if (payloadLen >= 4 && ptr[4] == 0xFE && ptr[5] == 0xED && ptr[6] == 0xDA && ptr[7] == 0x7A) {
-        emscripten_log(EM_LOG_WARN, "[DP] RX PlayerData from=%u size=%d", (unsigned)rawFrom, payloadLen - 4);
+        DP_LOG("[DP] RX PlayerData from=%u size=%d", (unsigned)rawFrom, payloadLen - 4);
         enqueueSetPlayerDataSysMsg(rawFrom, ptr + 8, (DWORD)(payloadLen - 4));
         return;
     }
@@ -429,8 +445,8 @@ EMSCRIPTEN_KEEPALIVE void ror_on_binary(const uint8_t* ptr, int len) {
     if (payloadLen > 0) memcpy(pkt.data, ptr + 4, payloadLen);
     g_rxTail = (g_rxTail + 1) % MAX_WS_PACKETS;
     ++g_rxCount;
-    emscripten_log(EM_LOG_WARN, "[DP] RX from=%u to=%u len=%d",
-                   (unsigned)pkt.fromId, (unsigned)pkt.toId, payloadLen);
+    DP_LOG("[DP] RX from=%u to=%u len=%d",
+           (unsigned)pkt.fromId, (unsigned)pkt.toId, payloadLen);
 }
 
 } // extern "C"
@@ -465,7 +481,7 @@ public:
 
     HRESULT STDMETHODCALLTYPE AddPlayerToGroup(DPID, DPID) { return DP_OK; }
     HRESULT STDMETHODCALLTYPE Close() {
-        emscripten_log(EM_LOG_WARN, "[DP] Close()");
+        DP_LOG("[DP] Close()");
         ws_ror_send_json("{\"t\":\"ror_leave\"}");
         g_inSession = false;
         g_isCreatingHost = false;
@@ -485,8 +501,8 @@ public:
         g_localPlayerId = id;
         if (lpidPlayer) *lpidPlayer = id;
         const char* pname = (lpPlayerName && lpPlayerName->lpszShortNameA) ? lpPlayerName->lpszShortNameA : "Player";
-        emscripten_log(EM_LOG_WARN, "[DP] CreatePlayer -> localId=%u serverId=%u name='%s' creatingHost=%d",
-                       (unsigned)id, (unsigned)g_myPlayerId, pname, (int)g_isCreatingHost);
+        DP_LOG("[DP] CreatePlayer -> localId=%u serverId=%u name='%s' creatingHost=%d",
+               (unsigned)id, (unsigned)g_myPlayerId, pname, (int)g_isCreatingHost);
         return DP_OK;
     }
     HRESULT STDMETHODCALLTYPE DeletePlayerFromGroup(DPID, DPID) { return DP_OK; }
@@ -496,8 +512,8 @@ public:
     HRESULT STDMETHODCALLTYPE EnumGroups(LPGUID, LPDPENUMPLAYERSCALLBACK2, LPVOID, DWORD) { return DP_OK; }
     HRESULT STDMETHODCALLTYPE EnumPlayers(LPGUID, LPDPENUMPLAYERSCALLBACK2 lpEnumPlayersCallback2, LPVOID lpContext, DWORD) {
         if (!lpEnumPlayersCallback2) return DPERR_INVALIDPARAMS;
-        emscripten_log(EM_LOG_WARN, "[DP] EnumPlayers count=%d localId=%u serverId=%u hostId=%u",
-                       g_playerCount, (unsigned)g_localPlayerId, (unsigned)g_myPlayerId, (unsigned)g_hostPlayerId);
+        DP_LOG("[DP] EnumPlayers count=%d localId=%u serverId=%u hostId=%u",
+               g_playerCount, (unsigned)g_localPlayerId, (unsigned)g_myPlayerId, (unsigned)g_hostPlayerId);
         for (int i = 0; i < g_playerCount; ++i) {
             const WsPlayerInfo& p = g_players[i];
             DPID mappedId = p.id;
@@ -543,7 +559,7 @@ public:
     HRESULT STDMETHODCALLTYPE GetPlayerAddress(DPID, LPVOID, LPDWORD) { return DP_OK; }
     HRESULT STDMETHODCALLTYPE GetPlayerCaps(DPID, LPDPCAPS lpDPCaps, DWORD) { return GetCaps(lpDPCaps, 0); }
     HRESULT STDMETHODCALLTYPE GetPlayerData(DPID idPlayer, LPVOID, LPDWORD, DWORD) {
-        emscripten_log(EM_LOG_WARN, "[DP] GetPlayerData id=%u", (unsigned)idPlayer);
+        DP_LOG("[DP] GetPlayerData id=%u", (unsigned)idPlayer);
         return DP_OK;
     }
     HRESULT STDMETHODCALLTYPE GetPlayerName(DPID idPlayer, LPVOID lpData, LPDWORD lpdwDataSize) {
@@ -577,8 +593,8 @@ public:
         desc->dwCurrentPlayers = (DWORD)(g_playerCount > 0 ? g_playerCount : 1);
         desc->guidInstance = makeRoomGuid(g_currentRoomId);
         desc->lpszSessionNameA = (g_currentRoomName[0] != '\0') ? g_currentRoomName : const_cast<char*>("RoR Game");
-        emscripten_log(EM_LOG_WARN, "[DP] GetSessionDesc room='%s' name='%s' players=%u",
-                       g_currentRoomId, desc->lpszSessionNameA, (unsigned)desc->dwCurrentPlayers);
+        DP_LOG("[DP] GetSessionDesc room='%s' name='%s' players=%u",
+               g_currentRoomId, desc->lpszSessionNameA, (unsigned)desc->dwCurrentPlayers);
         return DP_OK;
     }
     HRESULT STDMETHODCALLTYPE Initialize(LPGUID) {
@@ -600,7 +616,7 @@ public:
             copyStr(g_currentRoomName, sizeof(g_currentRoomName), rname);
             int maxP = (lpsd && lpsd->dwMaxPlayers >= 2) ? (int)lpsd->dwMaxPlayers : 8;
             snprintf(buf, sizeof(buf), "{\"t\":\"ror_create\",\"roomName\":\"%s\",\"playerName\":\"Host\",\"maxPlayers\":%d}", rname, maxP);
-            emscripten_log(EM_LOG_WARN, "[DP] Open CREATE: %s", buf);
+            DP_LOG("[DP] Open CREATE: %s", buf);
             ws_ror_send_json(buf);
             return DP_OK;
         }
@@ -618,7 +634,7 @@ public:
             if (rid[0] == '\0' && g_roomCount > 0) copyStr(rid, sizeof(rid), g_rooms[0].id);
             copyStr(g_currentRoomId, sizeof(g_currentRoomId), rid);
             snprintf(buf, sizeof(buf), "{\"t\":\"ror_join\",\"roomId\":\"%s\",\"playerName\":\"Player\"}", rid);
-            emscripten_log(EM_LOG_WARN, "[DP] Open JOIN: %s", buf);
+            DP_LOG("[DP] Open JOIN: %s", buf);
             ws_ror_send_json(buf);
             return DP_OK;
         }
@@ -650,25 +666,27 @@ public:
         }
         if (pkt.len > 0) memcpy(lpData, pkt.data, pkt.len);
         if (lpdwDataSize) *lpdwDataSize = (DWORD)pkt.len;
-        emscripten_log(EM_LOG_WARN, "[DP] Receive from=%u to=%u len=%d",
-                       (unsigned)pkt.fromId, (unsigned)pkt.toId, pkt.len);
+        DP_LOG("[DP] Receive from=%u to=%u len=%d",
+               (unsigned)pkt.fromId, (unsigned)pkt.toId, pkt.len);
         g_rxHead = (g_rxHead + 1) % MAX_WS_PACKETS;
         --g_rxCount;
         return DP_OK;
     }
     HRESULT STDMETHODCALLTYPE Send(DPID, DPID idTo, DWORD, LPVOID lpData, DWORD dwDataSize) {
-        uint32_t dest = 0; // Mặc định broadcast khi gửi DPID_ALLPLAYERS hoặc 0
+        uint32_t dest = 0;
         if (idTo != DPID_ALLPLAYERS && idTo != 0) dest = (uint32_t)idTo;
-        if (dwDataSize > 0 && lpData) {
-            const uint8_t* b = (const uint8_t*)lpData;
-            char hex[64] = "";
-            int n = dwDataSize < 16 ? (int)dwDataSize : 16;
-            for (int i = 0; i < n; ++i) snprintf(hex + i * 3, sizeof(hex) - i * 3, "%02X ", b[i]);
-            emscripten_log(EM_LOG_WARN, "[DP] Send idTo=%u dest=%u size=%u data=%s",
-                           (unsigned)idTo, (unsigned)dest, (unsigned)dwDataSize, hex);
-        } else {
-            emscripten_log(EM_LOG_WARN, "[DP] Send idTo=%u dest=%u size=%u",
-                           (unsigned)idTo, (unsigned)dest, (unsigned)dwDataSize);
+        if (dp_log_enabled()) {
+            if (dwDataSize > 0 && lpData) {
+                const uint8_t* b = (const uint8_t*)lpData;
+                char hex[64] = "";
+                int n = dwDataSize < 16 ? (int)dwDataSize : 16;
+                for (int i = 0; i < n; ++i) snprintf(hex + i * 3, sizeof(hex) - i * 3, "%02X ", b[i]);
+                emscripten_log(EM_LOG_WARN, "[DP] Send idTo=%u dest=%u size=%u data=%s",
+                               (unsigned)idTo, (unsigned)dest, (unsigned)dwDataSize, hex);
+            } else {
+                emscripten_log(EM_LOG_WARN, "[DP] Send idTo=%u dest=%u size=%u",
+                               (unsigned)idTo, (unsigned)dest, (unsigned)dwDataSize);
+            }
         }
         ws_ror_send_binary(dest, (const uint8_t*)lpData, (uint32_t)dwDataSize);
         return DP_OK;
@@ -677,7 +695,7 @@ public:
     HRESULT STDMETHODCALLTYPE SetGroupData(DPID, LPVOID, DWORD, DWORD) { return DP_OK; }
     HRESULT STDMETHODCALLTYPE SetGroupName(DPID, LPDPNAME, DWORD) { return DP_OK; }
     HRESULT STDMETHODCALLTYPE SetPlayerData(DPID idPlayer, LPVOID lpData, DWORD dwDataSize, DWORD) {
-        emscripten_log(EM_LOG_WARN, "[DP] SetPlayerData id=%u size=%u", (unsigned)idPlayer, (unsigned)dwDataSize);
+        DP_LOG("[DP] SetPlayerData id=%u size=%u", (unsigned)idPlayer, (unsigned)dwDataSize);
         if (!lpData || dwDataSize == 0) return DP_OK;
         uint8_t buf[4100];
         if (dwDataSize > 4096) dwDataSize = 4096;
