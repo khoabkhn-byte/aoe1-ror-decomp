@@ -212,7 +212,7 @@ TCommunications_Handler::TCommunications_Handler(void* WinHandle, unsigned char 
         } else {
             result = 0;
         }
-        this->FriendlyName = result;
+        this-> = result;
     }
 
     count = MaxPlayers + 1;
@@ -342,8 +342,8 @@ TCommunications_Handler::~TCommunications_Handler() {
     this->CloseSession();
     this->ReleaseComm();
     this->FreeOptions();
-    delete this->FriendlyName;
-    delete this->FormalName;
+    delete[] this->FriendlyName;
+    delete[] this->FormalName;
 
     unsigned int slot = 0;
     do {
@@ -380,9 +380,13 @@ void TCommunications_Handler::KillAnyMissingPlayers() {
                 dwSize = 0;
                 direct_play_interface->GetPlayerName(this->PlayerOptions.dcoID[i], 0, &dwSize);
 
-                buf = new char[dwSize];
-                hr = direct_play_interface->GetPlayerName(this->PlayerOptions.dcoID[i], buf, &dwSize);
-                delete[] buf;
+                if (dwSize == 0) {
+                    hr = DPERR_INVALIDPLAYER;
+                } else {
+                    buf = new char[dwSize];
+                    hr = direct_play_interface->GetPlayerName(this->PlayerOptions.dcoID[i], buf, &dwSize);
+                    delete[] buf;
+                }
 
                 if (hr != 0) {
                     kp.PlayerNo = i;
@@ -847,7 +851,11 @@ void TCommunications_Handler::GetDPLAYMessages() {
         this->RXPacketLength += dwSize;
         this->RXPackets++;
 
-        this->InCommBuff[dwSize] = 0;
+        if (dwSize < 4000) {
+            this->InCommBuff[dwSize] = 0;
+        } else {
+            this->InCommBuff[3999] = 0;
+        }
         if (dcoFromID != 0)
             this->PreprocessMessages(dwSize, buf, dcoFromID, dcoReceiveID, 0);
         else {
@@ -1046,7 +1054,9 @@ int TCommunications_Handler::PreprocessMessages(
         //! PlayerHighSerialNumber has 10 entries, so index 10 or more corrupts memory.
         //! DropDeadPlayer() also writes WasKicked and InvalidPlayer before its guard.
         unsigned int killed_player = *(unsigned int*) (CommBuff + 12);
-        this->PlayerHighSerialNumber[killed_player] = killed_player * 2000;
+        if (killed_player < 10) {
+            this->PlayerHighSerialNumber[killed_player] = killed_player * 2000;
+        }
         if (*(unsigned long*) (CommBuff + 16) == local_player_dpid)
             this->NotifyWindow(COMM_PLAYER_KICKED);
         return 1;
@@ -2199,7 +2209,7 @@ void TCommunications_Handler::ClearAllSerialNumbers() {
 }
 
 void TCommunications_Handler::ClearRXandTX() {
-    for (unsigned int i = 0; i < 501; ++i) {
+    for (unsigned int i = 0; i < 502; ++i) {
         HOLDER* entry = &this->OnHold[i];
         if (entry->HoldMsg != 0) {
             delete[] entry->HoldMsg;
@@ -2211,7 +2221,7 @@ void TCommunications_Handler::ClearRXandTX() {
         entry->dcoReceiveID = 0;
     }
 
-    for (unsigned int resend_index = 0; resend_index < 501; ++resend_index) {
+    for (unsigned int resend_index = 0; resend_index < 502; ++resend_index) {
         RESENDER* entry = &this->Resend[resend_index];
         entry->TimeSent = 0;
         if (entry->ResendMsg != 0) {
@@ -2250,7 +2260,7 @@ int TCommunications_Handler::CountWaitingMessages() {
 
     do {
         RESENDER* entry = &this->Resend[slot];
-        if (entry->Serial != 0) {
+        if (entry->Serial != 0 && entry->ResendMsg != 0) {
             L->Log(
                 "GTD: Ser #%d Slot=%d Cmd='%c' Len=%d not ackd yet by %d,%d,%d,%d,%d,%d,%d,%d", entry->Serial, slot,
                 (int) ((signed char) entry->ResendMsg[0]), entry->Length, entry->DestMap[1], entry->DestMap[2], entry->DestMap[3],
@@ -2337,10 +2347,10 @@ int TCommunications_Handler::StoreForResend(
     }
 
     unsigned int i;
-    for (i = 0; i < 501; i++) {
+    for (i = 0; i < 502; i++) {
         RESENDER* resend = &this->Resend[i];
         if (resend->Serial != 0) {
-            int command = (signed char) resend->ResendMsg[0];
+            int command = (resend->ResendMsg != 0) ? (signed char) resend->ResendMsg[0] : 0;
             L->Log(
                 "QUEUE Has Ser #%d (Slot=%d) Cmd=%d '%c' Len=%d not ackd yet by %d,%d,%d,%d,%d,%d,%d,%d ", resend->Serial, i,
                 command, command, resend->Length, resend->DestMap[1], resend->DestMap[2], resend->DestMap[3], resend->DestMap[4],
@@ -2349,23 +2359,31 @@ int TCommunications_Handler::StoreForResend(
             continue;
         }
 
+        if (resend->ResendMsg != 0) {
+            delete[] resend->ResendMsg;
+            resend->ResendMsg = 0;
+        }
         resend->Length = Length;
-        if (Length != 0) {
-            resend->ResendMsg = new char[resend->Length];
+        if (Length != 0 && OutCommBuff != 0) {
+            resend->ResendMsg = new char[Length];
             if (resend->ResendMsg != 0) {
-                memcpy(resend->ResendMsg, OutCommBuff, resend->Length);
-                resend->Length = Length;
+                memcpy(resend->ResendMsg, OutCommBuff, Length);
+            } else {
+                resend->Length = 0;
+                return 0;
             }
         }
         resend->Serial = SerialNumber;
-        memcpy(resend->DestMap, ResendDestMap, this->MaxGamePlayers * sizeof(unsigned int) + sizeof(unsigned int));
+        size_t copyCount = (this->MaxGamePlayers < 9) ? (this->MaxGamePlayers + 1) : 10;
+        memset(resend->DestMap, 0, sizeof(resend->DestMap));
+        memcpy(resend->DestMap, ResendDestMap, copyCount * sizeof(unsigned int));
 
         L->Log(
             "Stored %db for resend (Slot= %d ) SERIAL=%d  (MaxPlayers=%d)", Length, i, SerialNumber,
             (unsigned int) this->MaxGamePlayers
         );
 
-        for (unsigned int player = 1; player <= this->MaxGamePlayers; player++) {
+        for (unsigned int player = 1; player <= this->MaxGamePlayers && player < 10; player++) {
             if (resend->DestMap[player] != 0) {
                 L->Log("      to -> P#%d  retries=%d", player, ResendDestMap[player]);
             }
@@ -2387,19 +2405,19 @@ int TCommunications_Handler::TXAcknowledgeMessage(uint serialno, uint fromPlayer
         return 0;
     }
 
-    MSGFORMAT_ACKNOWLEDGE_GUARANTEED* ack = (MSGFORMAT_ACKNOWLEDGE_GUARANTEED*) (operator new(sizeof(*ack)));
-    ack->Command = 0x41;
-    ack->Serialno = serialno;
-
     if (local_player_dpid == 0) {
         L->Log("+++BAD DCOID=0 NO TX");
         return 0;
     }
 
+    MSGFORMAT_ACKNOWLEDGE_GUARANTEED ack;
+    ack.Command = 0x41;
+    ack.Serialno = serialno;
+
     unsigned long start = debug_timeGetTime(com_hand_source_path, 3411);
 
     unsigned int dco = this->PlayerOptions.dcoID[fromPlayer];
-    long result = direct_play_interface->Send(local_player_dpid, dco, 0, ack, sizeof(*ack));
+    long result = direct_play_interface->Send(local_player_dpid, dco, 0, &ack, sizeof(ack));
 
     unsigned long elapsed = debug_timeGetTime(com_hand_source_path, 3422) - start;
     if (elapsed > 0x32) {
@@ -2407,7 +2425,6 @@ int TCommunications_Handler::TXAcknowledgeMessage(uint serialno, uint fromPlayer
     }
 
     this->TXPacketLength += 8;
-    operator delete(ack);
 
     if (result == 0) {
         return 1;
@@ -2452,12 +2469,23 @@ int TCommunications_Handler::PurgeAcknowledgedStoredMessages() {
 
             if (NonAckCount == 0) {
                 L->Log("GTD: Ser #%d Slot=%d  Ackd by all. (Released)", this->Resend[i].Serial, i);
-                this->Resend[i].~RESENDER();
+                RESENDER* entry = &this->Resend[i];
+                if (entry->ResendMsg != 0) {
+                    delete[] entry->ResendMsg;
+                    entry->ResendMsg = 0;
+                }
+                entry->Serial = 0;
+                entry->Length = 0;
+                entry->TimeSent = 0;
+                for (int j = 0; j < 10; ++j) {
+                    entry->DestMap[j] = 0;
+                }
             }
         }
         i++;
     } while (i <= 501);
 
+    this->WaitingForAck = 0;
     for (i = 0; i <= 501; i++) {
         if (this->Resend[i].Serial != 0) {
             this->WaitingForAck++;
@@ -2610,7 +2638,6 @@ int TCommunications_Handler::TXResendReply(uint serial, uint toPlayer) {
     uint BadTransmitCount;
     uint GoodTransmitCount;
     long hr;
-    char* OutCommBuff;
     MSGFORMAT_RESEND nosuch;
     unsigned long now;
 
@@ -2643,12 +2670,13 @@ int TCommunications_Handler::TXResendReply(uint serial, uint toPlayer) {
     BadTransmitCount = 0;
     i = 0;
     do {
-        if (this->Resend[i].Serial == serial) {
+        if (this->Resend[i].Serial == serial && this->Resend[i].ResendMsg != 0) {
             sprintf(this->TBuff, "Found Resend Ser#%d for P#%d", this->Resend[i].Serial, toPlayer);
             L->Log(this->TBuff);
 
-            OutCommBuff = new char[this->Resend[i].Length];
-            this->Resend->DestMap[toPlayer]--;
+            if (this->Resend[i].DestMap[toPlayer] > 0) {
+                this->Resend[i].DestMap[toPlayer]--;
+            }
 
             if (local_player_dpid == 0) {
                 error_text = "+++BAD DCOID=0 NO TX";
@@ -2678,11 +2706,9 @@ int TCommunications_Handler::TXResendReply(uint serial, uint toPlayer) {
             L->Log(
                 "COMM: >>>>> RETRANSMIT P#%d Ser#%d (Slot#%d) Cmd %d '%c' MsgLength=%d Retx left=%d timeGetTime=%d", toPlayer,
                 this->Resend[i].Serial, i, (int) ((signed char) this->Resend[i].ResendMsg[0]),
-                (int) ((signed char) this->Resend[i].ResendMsg[0]), this->Resend[i].Length, this->Resend->DestMap[toPlayer],
+                (int) ((signed char) this->Resend[i].ResendMsg[0]), this->Resend[i].Length, this->Resend[i].DestMap[toPlayer],
                 debug_timeGetTime(com_hand_source_path, 3906)
             );
-
-            delete[] OutCommBuff;
         }
 
         ++i;
