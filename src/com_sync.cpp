@@ -1,4 +1,3 @@
-
 #include "../include/com_hand.h"
 #include "../include/game_globals.h"
 #include "../include/debuglog.h"
@@ -70,7 +69,7 @@ int RGE_Communications_Synchronize::Add(
 
     this->Offset++;
     if ((unsigned) this->Offset >= 0x36u) {
-        this->Offset = 0;
+        this->Offset = 1;
     }
 
     this->Check[this->Offset].WTime = worldtime;
@@ -136,9 +135,11 @@ unsigned long RGE_Communications_Synchronize::DoChecksum(unsigned long turn) {
         return 0;
     }
 
-    if (rge_base_game->world != 0) {
-        worldTime = rge_base_game->world->world_time;
+    if (rge_base_game == 0 || rge_base_game->world == 0) {
+        return 0;
     }
+
+    worldTime = rge_base_game->world->world_time;
 
     if (turn < (unsigned long) this->CheckTurn) {
         return 0;
@@ -158,16 +159,24 @@ unsigned long RGE_Communications_Synchronize::DoChecksum(unsigned long turn) {
         this->Comm->SendChatMsgAll(tmp);
     }
 
-    unified_visible_map_checksum = rge_base_game->world->players[0]->visible->checksumUnifiedVisible();
+    RGE_Game_World* world = rge_base_game->world;
+    if (world->players != 0 && world->player_num > 0 && world->players[0] != 0 && world->players[0]->visible != 0) {
+        unified_visible_map_checksum = world->players[0]->visible->checksumUnifiedVisible();
+    } else {
+        unified_visible_map_checksum = 0;
+    }
 
     int i = 1;
-    RGE_Game_World* world = rge_base_game->world;
-    if (i < world->player_num) {
+    if (world->players != 0 && i < world->player_num) {
         do {
-            visible_map_checksums[i] = world->players[i]->visible->checksumVisible();
+            if (world->players[i] != 0 && world->players[i]->visible != 0) {
+                visible_map_checksums[i] = world->players[i]->visible->checksumVisible();
+            } else {
+                visible_map_checksums[i] = 0;
+            }
             ++i;
             world = rge_base_game->world;
-        } while (i < world->player_num);
+        } while (world != 0 && world->players != 0 && i < world->player_num);
     }
 
     unsigned long unifiedChecksum = unified_visible_map_checksum;
@@ -313,7 +322,8 @@ void RGE_Communications_Synchronize::LogChecksums(
                 fputs("\n", file);
             }
 
-            sprintf(TBuff, "P#%d CSum=%d ", player_index, rge_base_game->GetChecksum(player_index));
+            int pChecksum = (rge_base_game != 0) ? rge_base_game->GetChecksum(player_index) : 0;
+            sprintf(TBuff, "P#%d CSum=%d ", player_index, pChecksum);
             L->Log(TBuff);
             if (file != 0) {
                 fputs(TBuff, file);
@@ -337,10 +347,8 @@ void RGE_Communications_Synchronize::LogChecksums(
     if (file != 0) {
         fputs(TBuff, file);
         fputs("\n", file);
-    }
-
-    if (file != 0) {
         fclose(file);
+        file = 0;
     }
 }
 
