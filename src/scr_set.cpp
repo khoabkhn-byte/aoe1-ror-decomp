@@ -206,6 +206,7 @@ TribeGameSettingsScreen::TribeGameSettingsScreen() : TScreenPanel("Game Settings
     this->difficultyDrop->append_line(STRING_ID_DIFFICULTY_MODERATE, RGE_DIFFICULTY_MODERATE);
     this->difficultyDrop->append_line(STRING_ID_DIFFICULTY_HARD, RGE_DIFFICULTY_HARD);
     this->difficultyDrop->append_line(STRING_ID_DIFFICULTY_HARDEST, RGE_DIFFICULTY_HARDEST);
+    this->difficultyDrop->append_line("Extreme", 5);
     this->difficultyDrop->set_help_info(STRING_ID_HELP_DIFFICULTY, -1);
 
     if (!this->create_check_box(this, &this->optionButton[0], 10, 360, 30, 30, 0, 0))
