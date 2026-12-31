@@ -3431,11 +3431,12 @@ void TRIBE_Game::let_game_begin() {
     }
 
     strcpy(diff_str, "Unknown");
-    this->get_string(STRING_ID_DIFFICULTY_BASE + this->difficulty(), &diff_str[0], 256);
+    if (this->difficulty() == 5) {
+        strcpy(diff_str, "Extreme");
+    } else {
+        this->get_string(STRING_ID_DIFFICULTY_BASE + this->difficulty(), &diff_str[0], 256);
+    }
     sprintf(str, "    resources=%s, age=%s, victory=%s, difficulty=%s", res_str, age_str, vic_str, diff_str);
-    run_log(str, 0);
-
-    sprintf(str, "    fulltech=%d, revealmap=%d", this->fullTechTree(), this->fullVisibility());
     run_log(str, 0);
 
     sprintf(str, "    numplayers=%d", this->world->player_num - 1);
