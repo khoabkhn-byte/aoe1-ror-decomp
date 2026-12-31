@@ -1725,7 +1725,7 @@ void TRIBE_Player::loadAIInformation(char* bL, char* cP, char* rS, int mood, int
 
         int r = rge_base_game->difficulty();
         this->playerAI->logCommonHistory("Setting difficulty level to %d.", r);
-        this->playerAI->strategyAI.setDifficultyLevel(r);
+        this->playerAI->strategyAI.setDifficultyLevel(r == 5 ? RGE_DIFFICULTY_HARDEST : r);
         this->playerAI->updateBuildAIWithObjects();
 
         for (int i = 1; i < this->world->player_num; ++i) {
@@ -1877,6 +1877,7 @@ int TRIBE_Player::intelligentCivSelection(int mapType, int gameType, int mapSize
 void TRIBE_Player::intelligentBuildListAndRulesSelection(char* b, char* r, int mapType, int gameType, int mapSize) {
     int i;
     int difficultyLevel;
+    int isExtreme;
     int buildLists[125];
     int mostBuiltUnit2;
     char tempString[256];
@@ -1886,6 +1887,10 @@ void TRIBE_Player::intelligentBuildListAndRulesSelection(char* b, char* r, int m
     }
 
     difficultyLevel = rge_base_game->difficulty();
+    isExtreme = (difficultyLevel == 5);
+    if (isExtreme) {
+        difficultyLevel = RGE_DIFFICULTY_HARDEST;
+    }
     memset(buildLists, 0, sizeof(buildLists));
 
     switch (this->master_player_id) {
@@ -2895,6 +2900,12 @@ selectedCountersDone:
             cheatWood = 2000;
             cheatStone = 2000;
             cheatGold = 2000;
+        }
+        if (isExtreme) {
+            cheatFood = 4000;
+            cheatWood = 4000;
+            cheatStone = 4000;
+            cheatGold = 4000;
         }
         this->playerAI->strategyAI.setRule(0x8A, cheatFood);
         this->playerAI->strategyAI.setRule(0x8B, cheatWood);
