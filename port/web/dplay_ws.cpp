@@ -9,7 +9,7 @@ namespace {
 
 static const int MAX_WS_ROOMS = 64;
 static const int MAX_WS_PLAYERS = 16;
-static const int MAX_WS_PACKETS = 512;
+static const int MAX_WS_PACKETS = 1024;
 static const int MAX_WS_PKT_SIZE = 4096;
 
 #ifndef DPSYS_CREATEPLAYERORGROUP
@@ -22,13 +22,15 @@ static const int MAX_WS_PKT_SIZE = 4096;
 #define DPRECEIVE_PEEK 0x00000008
 #endif
 
-EM_JS(int, dp_log_enabled, (), {
-    return (typeof window !== 'undefined' && window.__ROR_DP_LOG) ? 1 : 0;
-});
+static bool g_dpLog = false;
+
+extern "C" EMSCRIPTEN_KEEPALIVE void ror_set_dp_log(int on) {
+    g_dpLog = (on != 0);
+}
 
 #define DP_LOG(...) \
     do { \
-        if (dp_log_enabled()) { \
+        if (g_dpLog) { \
             emscripten_log(EM_LOG_WARN, __VA_ARGS__); \
         } \
     } while (0)
@@ -310,15 +312,19 @@ EM_JS(void, ws_ror_send_json, (const char* jsonStr), {
 });
 
 EM_JS(void, ws_ror_send_binary, (uint32_t destId, const uint8_t* data, uint32_t len), {
-    var out = new Uint8Array(4 + len);
-    var dv = new DataView(out.buffer);
-    dv.setUint32(0, destId, true);
+    var total = 4 + len;
+    if (!Module._rorTxBuf || Module._rorTxBuf.length < total) {
+        var cap = Math.max(total, 512);
+        Module._rorTxBuf = new Uint8Array(cap);
+        Module._rorTxView = new DataView(Module._rorTxBuf.buffer);
+    }
+    Module._rorTxView.setUint32(0, destId, true);
     if (len > 0 && data) {
-        out.set(HEAPU8.subarray(data, data + len), 4);
+        Module._rorTxBuf.set(HEAPU8.subarray(data, data + len), 4);
     }
     var ws = Module._rorWs;
     if (ws && ws.readyState === 1) {
-        ws.send(out.buffer);
+        ws.send(Module._rorTxBuf.subarray(0, total));
     }
 });
 
@@ -425,7 +431,10 @@ EMSCRIPTEN_KEEPALIVE void ror_on_room_closed() {
 
 EMSCRIPTEN_KEEPALIVE void ror_on_binary(const uint8_t* ptr, int len) {
     if (!g_inSession || len < 4) return;
-    if (g_rxCount >= MAX_WS_PACKETS) return;
+    if (g_rxCount >= MAX_WS_PACKETS) {
+        emscripten_log(EM_LOG_ERROR, "[DP] RX QUEUE FULL!");
+        return;
+    }
     int payloadLen = len - 4;
     DPID rawFrom = 0;
     memcpy(&rawFrom, ptr, 4);
@@ -546,8 +555,14 @@ public:
         if (!lpDPCaps) return DPERR_INVALIDPARAMS;
         memset(lpDPCaps, 0, sizeof(*lpDPCaps));
         lpDPCaps->dwSize = sizeof(*lpDPCaps);
+        lpDPCaps->dwFlags = DPCAPS_GUARANTEEDSUPPORTED |
+                            (g_isCreatingHost || (g_myPlayerId != 0 && g_myPlayerId == g_hostPlayerId)
+                                ? DPCAPS_ISHOST : 0);
         lpDPCaps->dwMaxPlayers = 8;
         lpDPCaps->dwMaxBufferSize = 65536;
+        lpDPCaps->dwMaxLocalPlayers = 1;
+        lpDPCaps->dwLatency = 100;
+        lpDPCaps->dwTimeout = 5000;
         return DP_OK;
     }
     HRESULT STDMETHODCALLTYPE GetGroupData(DPID, LPVOID, LPDWORD, DWORD) { return DP_OK; }
@@ -675,7 +690,7 @@ public:
     HRESULT STDMETHODCALLTYPE Send(DPID, DPID idTo, DWORD, LPVOID lpData, DWORD dwDataSize) {
         uint32_t dest = 0;
         if (idTo != DPID_ALLPLAYERS && idTo != 0) dest = (uint32_t)idTo;
-        if (dp_log_enabled()) {
+        if (g_dpLog) {
             if (dwDataSize > 0 && lpData) {
                 const uint8_t* b = (const uint8_t*)lpData;
                 char hex[64] = "";
