@@ -2279,6 +2279,13 @@ void TRIBE_Player::intelligentBuildListAndRulesSelection(char* b, char* r, int m
         --count;
     } while (count != 0);
 
+    if (total <= 0) {
+        fprintf(stderr, "[AI_BL_ERR] p=%d civ=%d total=%d -> skip\n",
+                (int)this->id, (int)this->master_player_id, total);
+        b[0] = '\0';
+        strcpy(r, tplayerRandomName);
+        return;
+    }
     int randomValue = debug_rand(tplayerSourceName, 3137);
     int remainder = randomValue % total;
     int selectedBuildList = 0;
