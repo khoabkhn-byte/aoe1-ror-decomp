@@ -514,9 +514,12 @@ unsigned char TRIBE_World::new_game(RGE_Player_Info& info, int myPlayerNum) {
         sprintf(str2, rge_base_game->get_string(STRING_ID_RESOURCE_LEVEL_FORMAT), str1);
         sprintf(description, newline_join_format, description, str2);
 
-        ((TRIBE_Game*) rge_base_game)->difficulty();
-        ((TRIBE_Game*) rge_base_game)
-            ->get_string(((TRIBE_Game*) rge_base_game)->difficulty() + STRING_ID_DIFFICULTY_BASE, str1, 256);
+        int diff = ((TRIBE_Game*) rge_base_game)->difficulty();
+        if (diff == 5) {
+            strcpy(str1, "Extreme");
+        } else {
+            ((TRIBE_Game*) rge_base_game)->get_string(diff + STRING_ID_DIFFICULTY_BASE, str1, 256);
+        }
         ((TRIBE_Game*) rge_base_game)->get_string(STRING_ID_DIFFICULTY_FORMAT, str2, 256);
         sprintf(str3, str2, str1);
         sprintf(description, newline_join_format, description, str3);
