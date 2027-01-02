@@ -439,6 +439,9 @@ int TribeMainDecisionAIModule::update(int timeLimit) {
         && this->player->world->world_time >= 900000) {
         this->extreme15mBonusGiven = 1;
 
+        fprintf(stderr, "[AI_EXTREME_15M] p=%d world_time=%lu +2000F +2000W +1000S +2000G\n",
+                this->player->id, (unsigned long) this->player->world->world_time);
+
         this->player->command_add_attribute(0, 2000.0f); // Food
         this->player->command_add_attribute(1, 2000.0f); // Wood
         this->player->command_add_attribute(2, 1000.0f); // Stone
