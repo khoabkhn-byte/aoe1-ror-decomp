@@ -2006,8 +2006,12 @@ void TribeMPSetupScreen::updateSummary() {
     this->settingText[setting]->set_active(1);
     ++setting;
 
-    rge_base_game->difficulty();
-    this->get_string(rge_base_game->difficulty() + STRING_ID_DIFFICULTY_BASE, str1, 256);
+    int diff = rge_base_game->difficulty();
+    if (diff == 5) {
+        strcpy(str1, "Extreme");
+    } else {
+        this->get_string(diff + STRING_ID_DIFFICULTY_BASE, str1, 256);
+    }
     this->get_string(STRING_ID_DIFFICULTY_FORMAT, str2, 256);
     sprintf(str3, str2, str1);
     this->settingText[setting]->set_text(str3);
@@ -2480,8 +2484,12 @@ TRIBE_Screen_Wait::TRIBE_Screen_Wait() : TScreenPanel("Multiplayer Wait Screen")
     this->settingText[i]->set_active(1);
     i++;
 
-    rge_base_game->difficulty();
-    get_string(rge_base_game->difficulty() + STRING_ID_DIFFICULTY_BASE, str1, 256);
+    int diff = rge_base_game->difficulty();
+    if (diff == 5) {
+        strcpy(str1, "Extreme");
+    } else {
+        get_string(diff + STRING_ID_DIFFICULTY_BASE, str1, 256);
+    }
     get_string(STRING_ID_DIFFICULTY_FORMAT, str2, 256); // "Difficulty Level: %s"
     sprintf(str3, str2, str1);
     this->settingText[i]->set_text(str3);
