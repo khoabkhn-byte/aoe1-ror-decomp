@@ -2797,6 +2797,10 @@ selectedCountersDone:
     if (difficultyLevel == RGE_DIFFICULTY_HARDEST && debug_rand(tplayerSourceName, 3699) % 3 == 0) {
         attackTime -= 300;
     }
+    if (isExtreme) {
+        attackTime = attackTime / 2;
+        if (attackTime < 180) attackTime = 180;
+    }
     this->playerAI->strategyAI.setRule(SNInitialAttackDelay, attackTime);
     this->playerAI->strategyAI.setRule(SNMinimumAttackGroupSize, 2);
     this->playerAI->strategyAI.setRule(SNMaximumAttackGroupSize, 10);
