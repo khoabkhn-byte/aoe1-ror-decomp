@@ -49,6 +49,7 @@ class TribeMainDecisionAIModule : public MainDecisionAIModule {
     int decidedInitialDiplomacy;
     int requiredDiplomacyTributeAmount;
     int tributeGiven[9];
+    int extreme15mBonusGiven;
 
     TribeMainDecisionAIModule(
         void* pW, int playerID, char* playerName, TRIBE_Player* aiP, char* buildListName, char* cityPlanName, char* ruleSetName
