@@ -80,7 +80,7 @@ class TribeMainDecisionAIModule : public MainDecisionAIModule {
 };
 
 #if !defined(__LP64__) && !defined(_WIN64) && !defined(__wasm64__)
-typedef char taimdmd_tribe_main_size[(sizeof(TribeMainDecisionAIModule) == 0x125C8) ? 1 : -1];
+typedef char taimdmd_tribe_main_size[(sizeof(TribeMainDecisionAIModule) == 0x125CC) ? 1 : -1];
 #endif
 
 #endif // AOE1_TAIMDMD_H
