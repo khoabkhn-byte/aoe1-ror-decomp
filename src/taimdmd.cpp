@@ -18,6 +18,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+static bool extreme15mBonusGiven[9] = { false };
+
 typedef unsigned char uchar;
 
 extern int startLoggingAI;
@@ -162,6 +164,7 @@ int TribeMainDecisionAIModule::update(int timeLimit) {
     char tempString[256];
 
     if (this->player->world->game_state == 0 && this->firstUpdate == 1) {
+        extreme15mBonusGiven[this->player->id] = false;
         this->firstUpdate = 0;
         this->logCommonHistory("Initial Diplomacy Settings:");
         for (int i = 1; i < this->player->world->player_num; i++) {
@@ -426,6 +429,20 @@ int TribeMainDecisionAIModule::update(int timeLimit) {
                 }
             }
         }
+    }
+
+    if (this->player->world->game_state == 0
+        && this->player->computerPlayer() == 1
+        && rge_base_game->difficulty() == 5
+        && this->player->id >= 1 && this->player->id < 9
+        && !extreme15mBonusGiven[this->player->id]
+        && this->player->world->world_time >= 900000) {
+        extreme15mBonusGiven[this->player->id] = true;
+
+        this->player->command_add_attribute(0, 2000.0f); // Food
+        this->player->command_add_attribute(1, 2000.0f); // Wood
+        this->player->command_add_attribute(2, 1000.0f); // Stone
+        this->player->command_add_attribute(3, 2000.0f); // Gold
     }
 
     if (this->player->world->game_state == 0 && this->player->world->currentUpdateComputerPlayer == this->player->id) {
